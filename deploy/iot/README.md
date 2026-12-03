@@ -10,8 +10,9 @@ region and keep everything in it. The box and the platform must use the same reg
 - **Account ID**: the 12-digit number in the console's top-right menu.
 - **Data endpoint**: IoT Core → **Settings** → *Device data endpoint*. It looks like
   `xxxxxxxxxxxxxx-ats.iot.ap-south-1.amazonaws.com`. Both the platform and the box use it.
-- **boxId**: the box's UUID from the platform registry. Register the box on the platform
-  (`POST /api/internal/boxes/register-box`) and copy `boxId` from the response.
+- **Thing name** for the box. For this test, pick any name, e.g. `pravah-test-box-01`.
+  The box does not need to be registered with the platform. (A registered box uses its
+  registry `boxId` UUID instead.) It is used as `<boxId>` below.
 
 ## 1. Create the two policies
 
@@ -30,7 +31,7 @@ connection, which is what restricts each box to its own topics.
 
 IoT Core → **Manage → All devices → Things → Create things** → *Create single thing*.
 
-1. **Thing name**: the `boxId` UUID, lowercase. It must equal the box's MQTT client ID.
+1. **Thing name**: the name from step 0. It must equal the box's MQTT client ID.
 2. No device shadow.
 3. Certificate: **Auto-generate a new certificate**.
 4. Attach policy: **`pravah-box`**.
@@ -75,15 +76,15 @@ Start `pravah-platform` with `IOT_ENDPOINT`, `IOT_CERTIFICATE_PATH` and
 Then:
 
 ```
-curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/boxes/<boxId>/ping
+curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/boxes/<thing name>/ping
 ```
 
 ## If something fails
 
 - **Connection keeps failing** in either log: check the endpoint and region, that the
   certificate is **Active**, and that the right policy is attached to it.
-- **Connected but no reply**: the box's thing name, its `PRAVAH_BOX_ID` and the `boxId`
-  in the URL must be the same UUID, lowercase. A mismatch connects but is not allowed
+- **Connected but no reply**: the box's thing name, its `PRAVAH_BOX_ID` and the name
+  in the URL must be exactly the same, including case. A mismatch connects but is not allowed
   to subscribe.
 - IoT Core → **Monitor** and CloudWatch Logs (after enabling logging under
   **Settings → Logs**, level *Warning*) show policy denials.

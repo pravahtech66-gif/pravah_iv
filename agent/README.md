@@ -10,7 +10,7 @@ is not valid JSON, or has no `requestId`, gets no reply. The topics and payloads
 
 | Environment variable | Meaning |
 |---|---|
-| `PRAVAH_BOX_ID` | The box's lowercase UUID. Used as the MQTT client ID and in the topic names. |
+| `PRAVAH_BOX_ID` | The box's IoT thing name: its registry UUID once registered, any valid thing name before that. Used as the MQTT client ID and in the topic names. |
 | `PRAVAH_IOT_ENDPOINT` | The AWS IoT Core data endpoint. |
 | `PRAVAH_IOT_CERTIFICATE_PATH` | Path to the box's X.509 certificate. |
 | `PRAVAH_IOT_PRIVATE_KEY_PATH` | Path to the certificate's private key. |

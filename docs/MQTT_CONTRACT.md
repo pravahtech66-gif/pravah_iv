@@ -10,7 +10,7 @@ in the box agent plan, and the topic layout is the one later features extend.
 
 | Who | MQTT client ID | IoT thing | Credential |
 |---|---|---|---|
-| A box | its `boxId`: the lowercase UUID the platform's box registry gave it | same as client ID | its own X.509 certificate |
+| A box | its `boxId`: the box's IoT thing name. Once the box is registered, this is the lowercase UUID the platform's registry gave it. Before that, any valid thing name, e.g. `pravah-test-box-01` | same as client ID | its own X.509 certificate |
 | The platform | `pravah-platform-<environment>`, e.g. `pravah-platform-local` | none | its own X.509 certificate |
 
 A box's client ID must equal its thing name. Its IoT policy only lets it connect under
@@ -66,7 +66,7 @@ UUID never reaches the console.
 | Route | Who | Names the box by |
 |---|---|---|
 | `POST /api/stations/{stationId}/ping` | A site admin, from the console (session cookie) | The station it serves, at the admin's own site |
-| `POST /api/internal/boxes/{boxId}/ping` | Pravah staff, for testing (`X-Internal-Token`) | Its registry `boxId` |
+| `POST /api/internal/boxes/{thingName}/ping` | Pravah staff, for testing (`X-Internal-Token`) | Its IoT thing name, registered or not |
 
 | Outcome | Status | Body |
 |---|---|---|
@@ -74,8 +74,8 @@ UUID never reaches the console.
 | Station unknown or another site's (admin route) | 404 | `station_not_found` |
 | Station has no box (admin route) | 404 | `box_not_found` |
 | Not an admin (admin route) | 403 | `admin_only` |
-| No box with that ID in the registry (staff route) | 404 | `box_not_found` |
-| No reply within the timeout (default 5 s) | 504 | `box_not_responding` |
+| Thing name outside AWS's rule, 1–128 of `a-zA-Z0-9:_-` (staff route) | 422 | `validation_failed` |
+| No reply within the timeout (default 5 s), including a name nothing is listening on | 504 | `box_not_responding` |
 | The platform has no IoT Core settings | 503 | `iot_not_configured` |
 
 `roundTripMillis` is measured on the platform's own clock, from publishing the request to
