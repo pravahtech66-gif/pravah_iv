@@ -181,7 +181,8 @@ time-median aggregate (F₅), and estimates the flow direction automatically. Th
 no pipeline upload or pipeline choice; do not reintroduce one.
 
 The cloud side (fleet ingest, operator dashboard, device config) is a separate repo,
-`pravah-platform`. This repo never talks to it yet.
+`pravah-platform`. The box agent in `agent/` (Java, a separate process) talks to it only
+through AWS IoT Core, as `docs/MQTT_CONTRACT.md` defines; the LSPIV app never does.
 
 ## Where the context lives
 
