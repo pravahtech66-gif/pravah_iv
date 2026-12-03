@@ -58,14 +58,23 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
 - `boxTime` is the box's own clock when it handled the request.
 - A request without a `requestId`, or that is not valid JSON, gets no reply.
 
-### Platform HTTP endpoint
+### Platform HTTP endpoints
 
-`POST /api/internal/boxes/{boxId}/ping` with the `X-Internal-Token` header.
+Both send the same ping and return the same body. Neither returns the box's id, so the
+UUID never reaches the console.
+
+| Route | Who | Names the box by |
+|---|---|---|
+| `POST /api/stations/{stationId}/ping` | A site admin, from the console (session cookie) | The station it serves, at the admin's own site |
+| `POST /api/internal/boxes/{boxId}/ping` | Pravah staff, for testing (`X-Internal-Token`) | Its registry `boxId` |
 
 | Outcome | Status | Body |
 |---|---|---|
-| Box replied | 200 | `{"boxId", "boxReplyStatus": 200, "boxTime", "roundTripMillis"}` |
-| No box with that ID in the registry | 404 | `box_not_found` |
+| Box replied | 200 | `{"boxReplyStatus": 200, "boxTime", "roundTripMillis"}` |
+| Station unknown or another site's (admin route) | 404 | `station_not_found` |
+| Station has no box (admin route) | 404 | `box_not_found` |
+| Not an admin (admin route) | 403 | `admin_only` |
+| No box with that ID in the registry (staff route) | 404 | `box_not_found` |
 | No reply within the timeout (default 5 s) | 504 | `box_not_responding` |
 | The platform has no IoT Core settings | 503 | `iot_not_configured` |
 

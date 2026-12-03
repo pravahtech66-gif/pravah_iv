@@ -37,7 +37,8 @@ IoT Core → **Manage → All devices → Things → Create things** → *Create
 5. Download **the device certificate** (`…-certificate.pem.crt`) and **the private key**
    (`…-private.pem.key`). The private key can only be downloaded on this screen.
 
-These two files go to the box as described in [`../BOX_HANDOFF.md`](../BOX_HANDOFF.md).
+These two files go to the box, where the agent reads them from the paths in
+[`../agent.env.example`](../agent.env.example).
 Send them by `scp` or USB stick only, never by chat, email, or git.
 
 ## 3. Create the platform's certificate
