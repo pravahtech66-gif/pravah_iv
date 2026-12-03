@@ -1,0 +1,16 @@
+[Unit]
+Description=Pravah box agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pravah
+WorkingDirectory=/opt/pravah/agent
+EnvironmentFile=/etc/pravah/agent.env
+ExecStart=/usr/bin/java -Xmx128m -XX:+UseSerialGC -Xss512k -jar /opt/pravah/agent/pravah-agent.jar
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
