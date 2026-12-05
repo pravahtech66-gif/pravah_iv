@@ -7,3 +7,5 @@ rtsp/static/*
 !rtsp/static/js/
 !rtsp/static/assets/
 rtsp/recordings/
+
+target/
