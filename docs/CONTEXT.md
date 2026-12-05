@@ -913,57 +913,89 @@ the numbers."
 
 ---
 
-## agent/src/main/java/com/pravah/agent/iot/AwsIotMqttClient.java
+## agent/pravah_agent/iot/aws_iot_mqtt_client.py
 
-The box's MQTT 5 connection to AWS IoT Core. The same class, with Javadoc, is in
-`pravah-platform` (`com.pravah.platform.iot.AwsIotMqttClient`); keep the two in step.
+The box's MQTT 5 connection to AWS IoT Core, on `paho-mqtt` 2.1. It follows the same rules as
+`pravah-platform`'s `com.pravah.platform.iot.AwsIotMqttClient`, so both ends of the contract
+behave alike; keep the two in step when either changes.
 
-- **MQTT 5, AWS IoT Device SDK 1.34.1.** The same SDK and version as the platform client, so both
-  ends of the contract behave alike.
-- **The SDK retries on its own.** The client is started once and never stopped until shutdown, so a
-  box that boots without network connects when the network arrives.
-- **Clean session, set explicitly** (`withSessionBehavior(CLEAN)`). It is the SDK default, but the
-  next point depends on it, so it is not left to a default.
-- **Resubscribe on every connection** (`ConnectionEvents.onConnectionSuccess`). With a clean session
-  the broker forgets subscriptions when the connection drops. Subscribing only once would leave a
-  box that reconnected after a network blip deaf to pings, and it would look offline.
-- **Nothing queued while disconnected.** `publishMessage` fails at once when not connected, and the
-  offline queue is `FAIL_ALL_ON_DISCONNECT`. The SDK default would hold QoS 1 publishes and send them
-  after reconnecting; for a ping reply that means a late answer nobody is waiting for.
-- **The publish future reports IoT Core's answer** (`requirePublishAccepted`). MQTT 5 reason codes
-  from `0x80` up are refusals (e.g. `NOT_AUTHORIZED` when the policy denies the topic). Acceptance
+- **Python and `paho-mqtt`, not Java or AWS's SDK.** The box is short of CPU and memory, and it
+  already runs Python for LSPIV. A JVM idled at roughly 150–200 MB and spent seconds of full CPU on
+  every start; this process is a small fraction of that and starts in under a second. `paho-mqtt`
+  is pure Python with no native code, where AWS's `awsiotsdk` brings in the large `awscrt`
+  library.
+- **Mutual TLS from the two PEM files** (`run_forever`, `tls_set`). The server certificate is
+  checked against the system's CA store, which on Ubuntu includes Amazon Root CA 1. Port 8883.
+- **paho retries on its own.** `connect_async` plus `loop_forever(retry_first_connection=True)`
+  keeps trying with backoff from 1 to 120 seconds, so a box that boots without network connects
+  when the network arrives.
+- **Clean start, set explicitly** (`clean_start=True`). The next point depends on it.
+- **Resubscribe on every connection** (`_handle_connect`). With a clean start the broker forgets
+  subscriptions when the connection drops. Subscribing only once would leave a box that
+  reconnected after a network blip deaf to pings, and it would look offline. A connection IoT Core
+  refuses (CONNACK reason code from `0x80` up) is logged and sends no subscription.
+- **Nothing queued while disconnected.** `publish_message` fails at once when not connected, and a
+  disconnect fails every publish IoT Core had not yet acknowledged (`_handle_disconnect`). paho
+  itself may still resend such a message after reconnecting, and has no public way to drop it. For
+  a ping reply that is harmless: the platform ignores a reply whose `requestId` it is no longer
+  waiting for. Its late acknowledgement is discarded (`_abandoned_publish_ids`) rather than
+  settling an unrelated publish that later reuses the message ID.
+- **The publish future reports IoT Core's answer** (`_settle_publish_result`). MQTT 5 reason codes
+  from `0x80` up are refusals (e.g. `Not authorized` when the policy denies the topic). Acceptance
   is IoT Core's word only: it says nothing about whether the platform received the message.
+- **An acknowledgement can arrive before `publish` returns** (`_early_publish_results`). paho calls
+  `on_publish` from its network thread while holding its own lock, so `publish_message` cannot hold
+  a lock across `publish` without risking a deadlock. Instead whichever side comes second settles
+  the future. A ping reply is published from the network thread itself, where this cannot happen;
+  later features that publish from other threads can.
+- **A refused subscription is logged as an error** (`_handle_subscribe_result`), because it is the
+  one failure that leaves a connected box silently deaf.
+- **An exception in a handler does not stop the agent** (`suppress_exceptions = True`). paho logs
+  it and keeps the connection, instead of ending `loop_forever`.
 - **QoS 1.** Payloads are tiny, and a lost request or reply would read as a box being down.
-- **`topicMatchesFilter`** routes an incoming message to its handler by MQTT wildcard rules (`+` one
-  level, `#` everything below). Package-private so it can be tested without a broker.
+- **Topic routing is paho's** (`message_callback_add`), with MQTT wildcard rules (`+` one level, `#`
+  everything below).
 
-## agent/src/main/java/com/pravah/agent/services/ping/PingReplyService.java
+## agent/pravah_agent/services/ping_reply_service.py
 
 - **`requestId` is a string, echoed exactly as received.** The platform sends a UUID today, but the
   contract says "copied unchanged", and parsing it as a UUID would drop a reply over its format or
-  change its case.
+  change its case. A `requestId` that is missing, blank or not a string gets no reply.
 - **`sentAt` is not read.** The box has no use for it, and reading it would let a malformed
-  timestamp stop a reply. Jackson 3 ignores fields a record does not declare.
-- **"Answered ping" is logged only once IoT Core accepts the reply.** A refused or unsent reply logs
-  a warning instead, so the log never claims an answer that did not leave the box.
-- **Injected clock.** `boxTime` comes from a `java.time.Clock` bean so tests can fix the time.
+  timestamp stop a reply.
+- **Each reason for ignoring a request is logged separately** (`_read_ping_request`): not valid
+  JSON, not a JSON object, or no `requestId`.
+- **`boxTime` is UTC with millisecond precision** (`_format_box_time`), whatever time zone the box is
+  set to.
+- **"Answered ping" is logged only once IoT Core accepts the reply** (`_log_reply_outcome`). A
+  refused or unsent reply logs a warning instead, so the log never claims an answer that did not
+  leave the box.
+- **Injected clock.** `current_time` defaults to the system clock; tests pass a fixed time.
 
-## agent/src/main/java/com/pravah/agent/config/IotConfig.java
+## agent/pravah_agent/config/settings_loader.py
 
-- **All four settings are required at startup**, and a missing one names its environment variable.
+- **All four settings are required at startup**, and a missing or blank one names its environment
+  variable. `__main__` logs it and exits with status 1.
 - **`PRAVAH_BOX_ID` must be a valid IoT thing name** (1–128 of `a-zA-Z0-9:_-`). It is the MQTT client
   ID and part of every topic, so a `+`, `#` or `/` would change what the box subscribes to. The IoT
   policy would refuse it anyway; failing at startup says why.
-- **Web is off** (`spring.main.web-application-type: none`). The agent only makes outbound
-  connections and exposes no port, which also saves memory on a box with other work to do.
+
+## agent/tests/test_aws_iot_mqtt_client.py
+
+Exercises the production client without a broker: paho's `is_connected`, `publish` and `subscribe`
+are replaced on the real paho client, and the connection callbacks are called directly.
+`test_a_received_message_reaches_the_handler_for_its_topic_only` calls paho's private
+`_handle_on_message`, because it is the only way to check the handler wiring without a broker. If
+a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 
 ## deploy/pravah-agent.service
 
+- **Its own process, its own virtualenv** (`/opt/pravah/agent/.venv`). A crash, hang or broken
+  dependency upgrade in LSPIV cannot take the agent with it, and it starts on boot on its own.
 - **`OOMScoreAdjust=-500`:** when memory runs out, Linux kills the LSPIV process before the agent,
   so the box stays reachable and can report what happened.
-- **`-Xmx128m` caps only the Java heap.** Metaspace, thread stacks and the SDK's native code add to
-  it; measure the real figure on the box (`systemctl status pravah-agent`, `Memory:`).
 - **Hardening:** `NoNewPrivileges`, `ProtectSystem=full` (read-only `/usr`, `/boot`, `/etc`),
   `ProtectHome`, `PrivateTmp`. Not `ProtectSystem=strict` yet: later agent features will write
   state to disk, and `strict` would need each path listed.
-
+- **Memory is not capped.** Measure it on the box first (`systemctl status pravah-agent`,
+  `Memory:`) before setting `MemoryMax`.

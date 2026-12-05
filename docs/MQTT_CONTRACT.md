@@ -23,8 +23,9 @@ pravah/boxes/{boxId}/{feature}/{direction}
 ```
 
 All messages are UTF-8 JSON, camelCase, published at QoS 1. Timestamps are ISO-8601 in UTC
-with a trailing `Z`, with any number of fractional-second digits (a box on Linux sends
-microseconds). A receiver ignores fields it does not use.
+with a trailing `Z`, with any number of fractional-second digits (the box agent sends
+milliseconds, the platform's Java clock up to microseconds). A receiver ignores fields it does
+not use.
 
 ## Ping
 

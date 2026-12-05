@@ -1,10 +1,13 @@
 # Pravah box agent
 
-A small Java service that runs on each field box PC. It keeps an MQTT connection open to AWS IoT Core
-and answers pings: when the platform publishes a request on `pravah/boxes/{boxId}/ping/request`, the
-agent publishes `{requestId, status: 200, boxTime}` on `pravah/boxes/{boxId}/ping/reply`. A request that
-is not valid JSON, or has no `requestId`, gets no reply. The topics and payloads are defined in
-[`docs/MQTT_CONTRACT.md`](../docs/MQTT_CONTRACT.md).
+A small Python service that runs on each field box PC, as its own process beside the LSPIV app. It
+keeps an MQTT connection open to AWS IoT Core and answers pings: when the platform publishes a
+request on `pravah/boxes/{boxId}/ping/request`, the agent publishes `{requestId, status: 200, boxTime}`
+on `pravah/boxes/{boxId}/ping/reply`. A request that is not valid JSON, or has no `requestId`, gets no
+reply. The topics and payloads are defined in [`docs/MQTT_CONTRACT.md`](../docs/MQTT_CONTRACT.md).
+
+Its one dependency is `paho-mqtt` ([`requirements.txt`](requirements.txt)). It needs Python 3.10 or
+newer, which Ubuntu 22.04 and later ship.
 
 ## Settings
 
@@ -19,12 +22,41 @@ All four are required. If one is blank the agent refuses to start and names the 
 An example file is in [`deploy/agent.env.example`](../deploy/agent.env.example), and the systemd unit
 is [`deploy/pravah-agent.service`](../deploy/pravah-agent.service).
 
-## Build and run
+## Run it locally
+
+From `agent/`:
 
 ```
-./mvnw package
-java -jar target/pravah-agent.jar
+python -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pravah_agent
 ```
+
+The tests run with the rest of the repo's suite (`python -m pytest` from the repo root), or alone
+with `python -m pytest agent/tests`.
+
+## Install on a box
+
+As root, from a checkout of this repo:
+
+```
+apt install python3-venv
+useradd --system --no-create-home pravah
+mkdir -p /opt/pravah/agent /etc/pravah/iot
+cp -r agent/pravah_agent agent/requirements.txt /opt/pravah/agent/
+python3 -m venv /opt/pravah/agent/.venv
+/opt/pravah/agent/.venv/bin/pip install -r /opt/pravah/agent/requirements.txt
+install -m 600 -o pravah -g pravah <certificate> /etc/pravah/iot/certificate.pem.crt
+install -m 600 -o pravah -g pravah <private key> /etc/pravah/iot/private.pem.key
+install -m 640 -o root -g pravah deploy/agent.env.example /etc/pravah/agent.env
+cp deploy/pravah-agent.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now pravah-agent
+```
+
+Then fill in `/etc/pravah/agent.env`, `systemctl restart pravah-agent`, and follow the log with
+`journalctl -u pravah-agent -f`. The certificate and key come from the AWS setup in
+[`deploy/iot/README.md`](../deploy/iot/README.md), and travel by `scp` or USB stick only.
 
 ## Design notes
 
