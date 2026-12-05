@@ -187,7 +187,10 @@ through AWS IoT Core, as `docs/MQTT_CONTRACT.md` defines; the LSPIV app never do
 ## Where the context lives
 
 - `docs/CHANGES_FROM_SOURCE.md` — what changed from claude-test, bugs fixed, open TODOs.
-- `docs/CONTEXT.md` — the rationale that used to be code comments, per file.
+- `docs/CONTEXT.md` — the rationale that used to be code comments, per file, including the
+  Java box agent in `agent/`.
+- `docs/MQTT_CONTRACT.md` — the messages the box agent and `pravah-platform` exchange through
+  AWS IoT Core.
 - `docs/WALKTHROUGH.md` — architecture and the why behind non-obvious decisions.
 - `docs/FOLLOWUPS.md` — known bugs, deliberately unfixed and pinned by tests. Check it
   before "discovering" a bug.
@@ -213,4 +216,6 @@ python -m pytest -m golden
 test runs the real pipeline on the Kunah fixture video (`~/Desktop/Kunah_1.mp4`, or
 `PRAVAH_GOLDEN_VIDEO`); it is not in git and the test skips without it.
 `rtsp/bin/mediamtx/` is a vendored third-party binary and config used by
-`rtsp/rtsp_simulator.py`; it is exempt from the no-comments rule.
+`rtsp/rtsp_simulator.py`; it is exempt from the no-comments rule. So is the generated Maven
+wrapper (`agent/mvnw`, `agent/mvnw.cmd`, `agent/.mvn/`), whose licence headers and comments
+come with it.

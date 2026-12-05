@@ -23,7 +23,8 @@ pravah/boxes/{boxId}/{feature}/{direction}
 ```
 
 All messages are UTF-8 JSON, camelCase, published at QoS 1. Timestamps are ISO-8601 in UTC
-with a trailing `Z`.
+with a trailing `Z`, with any number of fractional-second digits (a box on Linux sends
+microseconds). A receiver ignores fields it does not use.
 
 ## Ping
 
@@ -52,7 +53,9 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
 }
 ```
 
-- `requestId` is copied from the request unchanged. The platform matches replies on it.
+- `requestId` is copied from the request unchanged, as a string. The platform sends a UUID and
+  matches replies on it.
+- `sentAt` is informational. The box does not read it.
 - `status` is always `200`. A box that is down sends nothing, and the platform reports the
   silence itself.
 - `boxTime` is the box's own clock when it handled the request.
@@ -75,7 +78,8 @@ UUID never reaches the console.
 | Station has no box (admin route) | 404 | `box_not_found` |
 | Not an admin (admin route) | 403 | `admin_only` |
 | Thing name outside AWS's rule, 1–128 of `a-zA-Z0-9:_-` (staff route) | 422 | `validation_failed` |
-| No reply within the timeout (default 5 s), including a name nothing is listening on | 504 | `box_not_responding` |
+| IoT Core did not accept the request: the platform is disconnected from it, or IoT Core refused the publish | 502 | `iot_publish_failed`, at once, without waiting |
+| IoT Core accepted the request, but no reply within the timeout (default 5 s), including a name nothing is listening on | 504 | `box_not_responding` |
 | The platform has no IoT Core settings | 503 | `iot_not_configured` |
 
 `roundTripMillis` is measured on the platform's own clock, from publishing the request to

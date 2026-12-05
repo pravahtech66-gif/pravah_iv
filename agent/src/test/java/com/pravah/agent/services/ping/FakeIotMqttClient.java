@@ -3,6 +3,7 @@ package com.pravah.agent.services.ping;
 import com.pravah.agent.iot.IotMqttClient;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 
 class FakeIotMqttClient implements IotMqttClient {
@@ -16,8 +17,9 @@ class FakeIotMqttClient implements IotMqttClient {
     private BiConsumer<String, byte[]> subscribedHandler;
 
     @Override
-    public void publishMessage(String topic, byte[] payload) {
+    public CompletableFuture<Void> publishMessage(String topic, byte[] payload) {
         publishedMessages.add(new PublishedMessage(topic, payload));
+        return CompletableFuture.completedFuture(null);
     }
 
     @Override

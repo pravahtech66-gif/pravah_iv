@@ -54,6 +54,21 @@ class PingReplyServiceTest {
     }
 
     @Test
+    void requestIdIsEchoedExactlyAsSent() {
+        mqttClient.deliverMessage(REQUEST_TOPIC, "{\"requestId\":\"ABC-Not-A-UUID\"}");
+
+        JsonNode reply = jsonMapper.readTree(mqttClient.publishedMessages.get(0).payload());
+        assertThat(reply.get("requestId").asString()).isEqualTo("ABC-Not-A-UUID");
+    }
+
+    @Test
+    void aMalformedSentAtDoesNotStopTheReply() {
+        mqttClient.deliverMessage(REQUEST_TOPIC, "{\"requestId\":\"r-1\",\"sentAt\":\"yesterday\"}");
+
+        assertThat(mqttClient.publishedMessages).hasSize(1);
+    }
+
+    @Test
     void invalidJsonPublishesNothing() {
         mqttClient.deliverMessage(REQUEST_TOPIC, "not json");
 

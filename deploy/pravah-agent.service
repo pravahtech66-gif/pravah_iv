@@ -11,6 +11,10 @@ ExecStart=/usr/bin/java -Xmx128m -XX:+UseSerialGC -Xss512k -jar /opt/pravah/agen
 Restart=always
 RestartSec=5
 OOMScoreAdjust=-500
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=multi-user.target

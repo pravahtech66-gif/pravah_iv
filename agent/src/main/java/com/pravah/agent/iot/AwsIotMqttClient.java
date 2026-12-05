@@ -2,6 +2,7 @@ package com.pravah.agent.iot;
 
 import com.pravah.agent.config.AgentProperties;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiConsumer;
 import org.slf4j.Logger;
@@ -13,9 +14,11 @@ import software.amazon.awssdk.crt.mqtt5.OnConnectionFailureReturn;
 import software.amazon.awssdk.crt.mqtt5.OnConnectionSuccessReturn;
 import software.amazon.awssdk.crt.mqtt5.OnDisconnectionReturn;
 import software.amazon.awssdk.crt.mqtt5.OnStoppedReturn;
+import software.amazon.awssdk.crt.mqtt5.PublishResult;
 import software.amazon.awssdk.crt.mqtt5.PublishReturn;
 import software.amazon.awssdk.crt.mqtt5.QOS;
 import software.amazon.awssdk.crt.mqtt5.packets.ConnectPacket;
+import software.amazon.awssdk.crt.mqtt5.packets.PubAckPacket;
 import software.amazon.awssdk.crt.mqtt5.packets.PublishPacket;
 import software.amazon.awssdk.crt.mqtt5.packets.SubscribePacket;
 import software.amazon.awssdk.iot.AwsIotMqtt5ClientBuilder;
@@ -34,6 +37,9 @@ public class AwsIotMqttClient implements IotMqttClient, AutoCloseable {
                         properties.iotEndpoint(), properties.certificatePath(), properties.privateKeyPath())) {
             builder.withConnectProperties(
                     new ConnectPacket.ConnectPacketBuilder().withClientId(properties.boxId()));
+            builder.withSessionBehavior(Mqtt5ClientOptions.ClientSessionBehavior.CLEAN);
+            builder.withOfflineQueueBehavior(
+                    Mqtt5ClientOptions.ClientOfflineQueueBehavior.FAIL_ALL_ON_DISCONNECT);
             builder.withLifeCycleEvents(new ConnectionEvents());
             builder.withPublishEvents(this::dispatchReceivedMessage);
             mqttClient = builder.build();
@@ -43,13 +49,19 @@ public class AwsIotMqttClient implements IotMqttClient, AutoCloseable {
     }
 
     @Override
-    public void publishMessage(String topic, byte[] payload) {
-        mqttClient.publish(
-                new PublishPacket.PublishPacketBuilder()
-                        .withTopic(topic)
-                        .withQOS(QOS.AT_LEAST_ONCE)
-                        .withPayload(payload)
-                        .build());
+    public CompletableFuture<Void> publishMessage(String topic, byte[] payload) {
+        if (!mqttClient.getIsConnected()) {
+            return CompletableFuture.failedFuture(
+                    new IllegalStateException("Not connected to AWS IoT Core"));
+        }
+        return mqttClient
+                .publish(
+                        new PublishPacket.PublishPacketBuilder()
+                                .withTopic(topic)
+                                .withQOS(QOS.AT_LEAST_ONCE)
+                                .withPayload(payload)
+                                .build())
+                .thenAccept(AwsIotMqttClient::requirePublishAccepted);
     }
 
     @Override
@@ -80,6 +92,14 @@ public class AwsIotMqttClient implements IotMqttClient, AutoCloseable {
                         });
     }
 
+    private static void requirePublishAccepted(PublishResult publishResult) {
+        PubAckPacket pubAck = publishResult.getResultPubAck();
+        if (pubAck != null && pubAck.getReasonCode().getValue() >= 0x80) {
+            throw new IllegalStateException(
+                    "AWS IoT Core refused the message: " + pubAck.getReasonCode());
+        }
+    }
+
     private void dispatchReceivedMessage(Mqtt5Client client, PublishReturn publishReturn) {
         PublishPacket packet = publishReturn.getPublishPacket();
         handlersByTopicFilter.forEach(
@@ -90,7 +110,7 @@ public class AwsIotMqttClient implements IotMqttClient, AutoCloseable {
                 });
     }
 
-    private static boolean topicMatchesFilter(String topic, String topicFilter) {
+    static boolean topicMatchesFilter(String topic, String topicFilter) {
         String[] topicLevels = topic.split("/", -1);
         String[] filterLevels = topicFilter.split("/", -1);
         for (int level = 0; level < filterLevels.length; level++) {

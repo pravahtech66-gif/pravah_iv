@@ -28,15 +28,4 @@ java -jar target/pravah-agent.jar
 
 ## Design notes
 
-- **MQTT 5.** It is what the platform client already uses, on the same AWS IoT Device SDK version
-  (1.34.1), so both ends of the contract behave alike.
-- **Resubscribe on every connection.** The session starts clean each time, so the broker forgets
-  subscriptions when the connection drops. Subscribing only once would leave a box that has
-  reconnected after a network blip silently deaf to pings, and it would look offline.
-- **QoS 1.** Payloads are tiny, and a lost request or reply would read as a box being down.
-- **The SDK retries on its own.** The client is started once and never stopped until shutdown, so a box
-  that boots without network connects when the network arrives.
-- **Injected clock.** `boxTime` comes from a `java.time.Clock` bean so tests can fix the time.
-- **Web is off.** The agent only makes outbound connections and exposes no port, so there is no web
-  server, which also saves memory on an 8 GB box that has other work to do. Field boxes sit behind
-  carrier-grade NAT and are unreachable from outside anyway.
+The rationale for the agent's design lives in [`docs/CONTEXT.md`](../docs/CONTEXT.md), under the `agent/` files.

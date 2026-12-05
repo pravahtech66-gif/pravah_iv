@@ -39,15 +39,26 @@ public class PingReplyService {
         try {
             request = jsonMapper.readValue(payload, PingRequestMessage.class);
         } catch (JacksonException failure) {
-            log.warn("Ignoring ping request on {}: not valid JSON", topic);
+            log.warn("Ignoring ping request on {}: not readable as a ping request", topic);
             return;
         }
-        if (request == null || request.requestId() == null) {
+        if (request == null || request.requestId() == null || request.requestId().isBlank()) {
             log.warn("Ignoring ping request on {}: no requestId", topic);
             return;
         }
         PingReplyMessage reply = new PingReplyMessage(request.requestId(), 200, clock.instant());
-        mqttClient.publishMessage(replyTopic, jsonMapper.writeValueAsBytes(reply));
-        log.info("Answered ping {}", request.requestId());
+        mqttClient
+                .publishMessage(replyTopic, jsonMapper.writeValueAsBytes(reply))
+                .whenComplete(
+                        (accepted, failure) -> {
+                            if (failure == null) {
+                                log.info("Answered ping {}", reply.requestId());
+                            } else {
+                                log.warn(
+                                        "Reply to ping {} was not accepted by AWS IoT Core",
+                                        reply.requestId(),
+                                        failure);
+                            }
+                        });
     }
 }
