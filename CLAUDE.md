@@ -181,14 +181,14 @@ time-median aggregate (F₅), and estimates the flow direction automatically. Th
 no pipeline upload or pipeline choice; do not reintroduce one.
 
 The cloud side (fleet ingest, operator dashboard, device config) is a separate repo,
-`pravah-platform`. The box agent in `agent/` (Java, a separate process) talks to it only
+`pravah-platform`. The box agent in `agent/` (Python, a separate process) talks to it only
 through AWS IoT Core, as `docs/MQTT_CONTRACT.md` defines; the LSPIV app never does.
 
 ## Where the context lives
 
 - `docs/CHANGES_FROM_SOURCE.md` — what changed from claude-test, bugs fixed, open TODOs.
 - `docs/CONTEXT.md` — the rationale that used to be code comments, per file, including the
-  Java box agent in `agent/`.
+  box agent in `agent/`.
 - `docs/MQTT_CONTRACT.md` — the messages the box agent and `pravah-platform` exchange through
   AWS IoT Core.
 - `docs/WALKTHROUGH.md` — architecture and the why behind non-obvious decisions.
@@ -203,7 +203,7 @@ through AWS IoT Core, as `docs/MQTT_CONTRACT.md` defines; the LSPIV app never do
 ## Commands
 
 ```
-pip install -r requirements.txt
+pip install -r requirements.txt -r agent/requirements.txt
 
 python rtsp/app_stream.py
 
@@ -216,6 +216,4 @@ python -m pytest -m golden
 test runs the real pipeline on the Kunah fixture video (`~/Desktop/Kunah_1.mp4`, or
 `PRAVAH_GOLDEN_VIDEO`); it is not in git and the test skips without it.
 `rtsp/bin/mediamtx/` is a vendored third-party binary and config used by
-`rtsp/rtsp_simulator.py`; it is exempt from the no-comments rule. So is the generated Maven
-wrapper (`agent/mvnw`, `agent/mvnw.cmd`, `agent/.mvn/`), whose licence headers and comments
-come with it.
+`rtsp/rtsp_simulator.py`; it is exempt from the no-comments rule.

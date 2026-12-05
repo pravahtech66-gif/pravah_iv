@@ -8,4 +8,3 @@ rtsp/static/*
 !rtsp/static/assets/
 rtsp/recordings/
 
-target/
