@@ -40,3 +40,10 @@ def clean_state():
     _reset()
     yield
     _reset()
+
+
+@pytest.fixture(autouse=True)
+def isolate_station_files(tmp_path, monkeypatch):
+    from streaming import config as streaming_config
+    monkeypatch.setattr(streaming_config, "STATION_STATE_PATH", tmp_path / "station_state.json")
+    monkeypatch.setattr(streaming_config, "RESULTS_OUTBOX_DIR", tmp_path / "results_outbox")

@@ -3,8 +3,9 @@
 The messages the box agent (`agent/`) and `pravah-platform` exchange through AWS IoT
 Core. Both sides are built against this file, so a change here is a change to both.
 
-Today it holds one exchange: **ping**. It is the first slice of the Phase 0 contract
-in the box agent plan, and the topic layout is the one later features extend.
+Today it holds four exchanges: **ping**, **snapshot**, **GCP apply** and **results**. Ping is the
+first slice of the Phase 0 contract in the box agent plan, and the topic layout is the one later
+features extend.
 
 ## Identity
 
@@ -86,6 +87,200 @@ UUID never reaches the console.
 `roundTripMillis` is measured on the platform's own clock, from publishing the request to
 receiving the reply. It does not depend on the box's clock being right. `boxTime` does, so a
 `boxTime` far from the platform's time means the box's NTP sync is off.
+
+## Snapshot
+
+Gets the camera's latest picture to the user within about 3 seconds, so GCPs can be marked on it.
+The request travels over MQTT. The picture does not: it is far larger than IoT Core's 128 KB
+message limit, so the box uploads it over HTTPS to the platform, which hands it to the user whose
+click started the request.
+
+### Request: platform → box
+
+Topic: `pravah/boxes/{boxId}/snapshot/request`
+
+```json
+{
+  "requestId": "0b9f6f0e-7a0c-4d57-a8a5-2f3a6f4d9c11",
+  "uploadToken": "k3Jp0m...random, at least 128 bits...",
+  "maxWidth": 1920,
+  "sentAt": "2026-12-11T10:15:30.120Z"
+}
+```
+
+- `uploadToken` is a random secret for this request and this box only. It is valid for about
+  10 seconds and accepted once. The box sends it back as the upload's bearer token and never logs it.
+- `maxWidth` is the widest picture wanted, in pixels, from 320 to 8192. The box scales down
+  keeping the aspect ratio, never up. Absent means 1920. The platform sets it per station.
+- A request without a `requestId` or `uploadToken`, with a `maxWidth` that is not a whole
+  number, or that is not valid JSON, gets no reply.
+
+### Upload: box → platform
+
+The box builds the address from its own `PRAVAH_PLATFORM_BASE_URL` setting. The request carries
+no address, so a forged message cannot send the picture elsewhere.
+
+```
+POST {platformBaseUrl}/api/box/snapshots/{requestId}
+Authorization: Bearer {uploadToken}
+Content-Type: image/jpeg
+X-Snapshot-Id: 3f9c...
+X-Source-Width: 2592
+X-Source-Height: 1944
+X-Image-Width: 1920
+X-Image-Height: 1440
+```
+
+The body is the JPEG. `X-Snapshot-Id` names the full-resolution frame the box keeps (its last 5).
+`X-Source-*` is that frame's size and `X-Image-*` the size of the picture sent. A click at (x, y) on
+the sent picture is at (x, y) × `X-Source-Width` / `X-Image-Width` on the stored frame.
+
+| Platform answer | Meaning |
+|---|---|
+| 204 | Accepted. The waiting user gets this picture. |
+| 404 | Unknown, expired, already used, or wrong token. One answer for all four. |
+| 413 / 415 | Too large, or not a JPEG. |
+
+### Failure reply: box → platform
+
+Topic: `pravah/boxes/{boxId}/snapshot/reply`. Sent only when the box cannot upload, so the platform
+need not wait out the timeout.
+
+```json
+{ "requestId": "0b9f6f0e-7a0c-4d57-a8a5-2f3a6f4d9c11", "status": 503, "reason": "the camera has no recent frame" }
+```
+
+`status` is 503 when the camera has no recent frame, 502 when the upload failed, and 500 for
+anything else.
+
+### Platform HTTP endpoint
+
+| Route | Who | Names the box by |
+|---|---|---|
+| `POST /api/stations/{stationId}/snapshot` | A site admin, from the console (session cookie) | The station it serves, at the admin's own site |
+
+It answers with the JPEG and the `X-Snapshot-Id`, `X-Source-*` and `X-Image-*` headers. Users at the
+same station share one request: a click while a request for that station is in flight waits for the
+same picture and gets the same `X-Snapshot-Id`, so everyone marks GCPs on one frame. No upload
+within 3 seconds is a 504 `box_not_responding`, a failure reply becomes its own status, and a
+station without a box is a 404 `box_not_found`, as for ping.
+
+## GCP apply
+
+Gives the box the ground control points, camera position, water level and area of interest a user
+entered on a snapshot, so the algorithm can run. The box saves them, keeps them across restarts,
+and starts or continues processing with them.
+
+### Request: platform → box
+
+Topic: `pravah/boxes/{boxId}/gcp/apply`
+
+```json
+{
+  "requestId": "5d1c6c0e-1d2f-4a4e-9f0b-7a3c1e2b9d40",
+  "snapshotId": "3f9c0a1b...",
+  "imageWidth": 1920,
+  "imageHeight": 1440,
+  "gcps": {
+    "pixels": [[412.5, 880.0], [1500.0, 902.25], [1440.0, 300.5], [380.0, 310.0]],
+    "world": [[0, 0, 0], [12.4, 0.3, 0.1], [11.9, 8.2, 0.2], [0.2, 7.9, 0.0]]
+  },
+  "lensPosition": [3.1, -4.2, 5.6],
+  "waterSurfaceElevation": 1.234,
+  "aoiCorners": [[500.0, 400.0], [1400.0, 410.0], [1380.0, 850.0], [520.0, 840.0]],
+  "sentAt": "2026-12-11T10:15:30.120Z"
+}
+```
+
+- `snapshotId`, `imageWidth` and `imageHeight` are the `X-Snapshot-Id`, `X-Image-Width` and
+  `X-Image-Height` of the picture the user marked. `gcps.pixels` and `aoiCorners` are positions on
+  that picture. The box scales them to the full-resolution frame it stored under `snapshotId`. The
+  picture's shape must match the stored frame's within 1 percent, or the request is refused.
+- `gcps.world` is in metres, relative to the GCP chosen as the origin, so the origin is `[0, 0, 0]`.
+  `gcps.pixels` and `gcps.world` have the same length, at least 4, and each world point has 3
+  numbers. `lensPosition` is the camera's position in the same frame, in metres.
+- `waterSurfaceElevation` is the water surface's height in the same frame, in metres. It is both
+  the survey level and the level used for the measurement. A box sensor's reading is not used by
+  this flow.
+- `aoiCorners` has exactly 4 points.
+- A request that is not valid JSON, or has no `requestId`, gets no reply.
+
+### Reply: box → platform
+
+Topic: `pravah/boxes/{boxId}/gcp/reply`
+
+```json
+{ "requestId": "5d1c6c0e-1d2f-4a4e-9f0b-7a3c1e2b9d40", "status": 200, "reason": "applied" }
+```
+
+| `status` | Meaning |
+|---|---|
+| 200 | Saved. Processing is running with the new settings from the next clip. |
+| 400 | The request is invalid. `reason` says which field. |
+| 404 | The box no longer holds `snapshotId` (it keeps the last 5). Take a new snapshot. |
+| 503 | The box has no camera address or clip length saved, or cannot start processing. |
+| 500 | Anything else. |
+
+`reason` is for logs and support, not for users.
+
+### Platform HTTP endpoint
+
+| Route | Who | Names the box by |
+|---|---|---|
+| `POST /api/stations/{stationId}/gcps` | A site admin, from the console (session cookie) | The station it serves, at the admin's own site |
+
+The body is the request above without `requestId` and `sentAt`. Statuses 200 and 400 pass through,
+404 is `snapshot_expired`, 503 is `box_cannot_start`, and no reply within 15 seconds is a 504
+`box_not_responding`. A second apply for a station while one is in flight is a 409
+`gcp_apply_in_progress`. The platform does not keep the GCPs; the box does.
+
+## Results
+
+The box reports each measurement as soon as it is made. Delivery is at least once: the box keeps
+every result until the platform acknowledges it, and sends it again if no acknowledgement comes,
+so the platform must tolerate a result arriving twice.
+
+### Report: box → platform
+
+Topic: `pravah/boxes/{boxId}/results/report`
+
+```json
+{
+  "resultId": "a2f0c3b4d5e64718a9b0c1d2e3f40516",
+  "batch": 12,
+  "measuredAt": "2026-12-11T10:15:30.120Z",
+  "status": "ok",
+  "meanSpeed": 0.52,
+  "medianSpeed": 0.5,
+  "maxSpeed": 0.91,
+  "fitnessScore": 0.93,
+  "fitnessStatus": "ok",
+  "fitnessReasons": [],
+  "waterSurfaceElevation": 1.234
+}
+```
+
+- `resultId` is unique per result and never reused. The platform keeps it and ignores a second
+  report with the same one.
+- `status` is `ok` for a measurement, or `camera_moved` when the clip was judged unfit and the
+  algorithm was skipped; the speeds are then `null` and the station needs its GCPs entered again.
+- Speeds are surface speeds in metres per second. `fitnessStatus` is `ok`, `low_confidence` or
+  `invalid`, and `fitnessScore` and `fitnessReasons` explain it. Any of the three may be `null`
+  when the fitness check could not run.
+- Clips that fail the integrity check produce no result and no report.
+- Discharge is not reported yet.
+
+### Acknowledgement: platform → box
+
+Topic: `pravah/boxes/{boxId}/results/ack`
+
+```json
+{ "resultId": "a2f0c3b4d5e64718a9b0c1d2e3f40516" }
+```
+
+Sent after the platform has stored the result, and again for a duplicate. The box then deletes
+it. Until then the box resends it about once a minute. A box keeps at most 10 000 unacknowledged
+results and drops the oldest beyond that.
 
 ## IoT policies
 

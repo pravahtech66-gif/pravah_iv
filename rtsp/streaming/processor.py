@@ -12,6 +12,7 @@ from streaming.clip_integrity import check_clip_integrity
 from streaming.clip_fitness import assess_clip_fitness
 from streaming.clip_manifest import write_clip_manifest
 from streaming.video_files import _cleanup_file
+from streaming.results_outbox import queue_result_for_report
 from piv import run_pipeline
 
 
@@ -22,6 +23,13 @@ def _assess_fitness_or_none(clip_path, config):
     except Exception as e:
         _slog(f"Fitness check unavailable ({type(e).__name__}) — running PIV without it")
         return None
+
+
+def _queue_result_for_report_or_log(result, config):
+    try:
+        queue_result_for_report(result, config.get("h_a"))
+    except OSError as e:
+        _slog(f"Batch {result['batch']}: could not queue the result for the platform ({e})")
 
 
 def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.Event) -> None:
@@ -77,6 +85,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                 }
                 with session_lock:
                     session["results"].append(result)
+                _queue_result_for_report_or_log(result, config)
                 _slog(f"Batch {batch_idx}: camera moved — recalibrate GCPs "
                       f"({'; '.join(fitness.reasons)}) — PIV skipped")
             else:
@@ -123,6 +132,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     }
                     with session_lock:
                         session["results"].append(result)
+                    _queue_result_for_report_or_log(result, config)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")
 
             audit_mp4 = audit_dir / f"vid_{batch_idx + 1}.mp4" if audit_dir else None

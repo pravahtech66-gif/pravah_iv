@@ -1,0 +1,173 @@
+import cv2
+import numpy as np
+import pytest
+
+import app_stream
+from streaming import config as streaming_config
+from streaming import results_outbox
+from streaming.session import session, session_lock
+from streaming.station_state import load_station_state, save_station_state
+
+SNAPSHOT_ID = "ab" * 16
+STORED_CONFIG = {"h_a": 0.5}
+
+
+@pytest.fixture()
+def environment(monkeypatch, tmp_path):
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir()
+    frame = np.zeros((1000, 2000, 3), dtype=np.uint8)
+    encoded_ok, jpeg = cv2.imencode(".jpg", frame)
+    assert encoded_ok
+    (snapshot_dir / f"{SNAPSHOT_ID}.jpg").write_bytes(jpeg.tobytes())
+    monkeypatch.setattr(streaming_config, "SNAPSHOT_DIR", snapshot_dir)
+    monkeypatch.setattr(app_stream, "SNAPSHOT_DIR", snapshot_dir)
+    monkeypatch.setattr(app_stream, "GCP_REFERENCE_PATH", tmp_path / "gcp_reference.jpg")
+    monkeypatch.setattr(app_stream, "_check_ffmpeg", lambda: True)
+    launches = []
+
+    def record_launch(rtsp_url, batch_duration_s, config, *rest):
+        launches.append((rtsp_url, batch_duration_s, config))
+        return "abcd1234"
+
+    monkeypatch.setattr(app_stream, "_launch_session", record_launch)
+    return {"launches": launches, "reference": tmp_path / "gcp_reference.jpg", "jpeg": jpeg.tobytes()}
+
+
+def apply_body(**changes):
+    body = {
+        "snapshot_id": SNAPSHOT_ID,
+        "image_width_px": 1000,
+        "image_height_px": 500,
+        "gcp_pixels": [[100, 100], [900, 100], [900, 400], [100, 400]],
+        "gcp_world": [[0, 0, 0], [8, 0, 0.1], [8, 6, 0.2], [0, 6, 0]],
+        "lens_position": [3.0, -4.0, 5.5],
+        "water_surface_elevation": 1.25,
+        "aoi_corners": [[200, 150], [800, 150], [800, 350], [200, 350]],
+    }
+    body.update(changes)
+    return body
+
+
+def set_session(status, rtsp_url="rtsp://running", batch_duration_s=45):
+    with session_lock:
+        session.update({"status": status, "rtsp_url": rtsp_url, "batch_duration_s": batch_duration_s})
+
+
+def test_a_running_session_gets_the_new_config_and_state_is_saved(client, clean_state, environment):
+    set_session("running")
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert response.status_code == 200
+    with session_lock:
+        applied = session["_pipeline_config"]
+    assert applied["gcps"]["src"][0] == [200.0, 200.0]
+    assert environment["launches"] == []
+    state = load_station_state()
+    assert state["running"] is True
+    assert state["rtsp_url"] == "rtsp://running"
+    assert state["batch_duration_s"] == 45
+    assert state["pipeline_config"] == applied
+
+
+def test_the_stored_snapshot_becomes_the_gcp_reference(client, clean_state, environment):
+    set_session("running")
+
+    client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert environment["reference"].read_bytes() == environment["jpeg"]
+
+
+def test_an_idle_box_with_saved_settings_starts_processing(client, clean_state, environment):
+    save_station_state("rtsp://saved", 60, STORED_CONFIG, running=False)
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert response.status_code == 200
+    rtsp_url, batch_duration_s, config = environment["launches"][0]
+    assert (rtsp_url, batch_duration_s) == ("rtsp://saved", 60)
+    assert config["h_a"] == 1.25
+    assert environment["reference"].exists()
+
+
+def test_an_idle_box_with_no_saved_camera_address_is_503_and_changes_nothing(client, clean_state, environment):
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert response.status_code == 503
+    assert "camera address" in response.get_json()["error"]
+    assert environment["launches"] == []
+    assert not environment["reference"].exists()
+
+
+def test_a_session_that_is_stopping_is_503(client, clean_state, environment):
+    set_session("stopping")
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert response.status_code == 503
+    assert not environment["reference"].exists()
+
+
+def test_a_box_without_ffmpeg_cannot_start_and_changes_nothing(client, clean_state, environment, monkeypatch):
+    save_station_state("rtsp://saved", 60, STORED_CONFIG, running=False)
+    monkeypatch.setattr(app_stream, "_check_ffmpeg", lambda: False)
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert response.status_code == 503
+    assert not environment["reference"].exists()
+
+
+def test_a_snapshot_the_box_does_not_hold_is_404_and_changes_nothing(client, clean_state, environment):
+    set_session("running")
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body(snapshot_id="cd" * 16))
+
+    assert response.status_code == 404
+    assert not environment["reference"].exists()
+    assert load_station_state() is None
+
+
+def test_an_invalid_body_is_400_and_changes_nothing(client, clean_state, environment):
+    set_session("running")
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body(gcp_pixels=[[1, 1]]))
+
+    assert response.status_code == 400
+    assert not environment["reference"].exists()
+    assert load_station_state() is None
+
+
+def test_a_body_that_is_not_an_object_is_400(client, clean_state, environment):
+    assert client.post("/api/stream/gcps/apply", json=[1, 2]).status_code == 400
+
+
+def test_the_outbox_lists_queued_results(client, clean_state):
+    result_id = results_outbox.queue_result_for_report(
+        {"batch": 1, "ts": 1796669777.0, "mean_speed": 0.4, "median_speed": 0.4, "max_speed": 0.5}, 1.0
+    )
+
+    response = client.get("/api/results/outbox")
+
+    assert response.status_code == 200
+    assert [report["resultId"] for report in response.get_json()["results"]] == [result_id]
+
+
+def test_the_outbox_limit_is_applied(client, clean_state):
+    for batch in range(4):
+        results_outbox.queue_result_for_report(
+            {"batch": batch, "ts": 1796669777.0 + batch, "mean_speed": 0.4, "median_speed": 0.4, "max_speed": 0.5}, 1.0
+        )
+
+    assert len(client.get("/api/results/outbox?limit=2").get_json()["results"]) == 2
+
+
+def test_deleting_a_result_acknowledges_it_once(client, clean_state):
+    result_id = results_outbox.queue_result_for_report(
+        {"batch": 1, "ts": 1796669777.0, "mean_speed": 0.4, "median_speed": 0.4, "max_speed": 0.5}, 1.0
+    )
+
+    assert client.delete(f"/api/results/outbox/{result_id}").status_code == 200
+    assert client.delete(f"/api/results/outbox/{result_id}").status_code == 404
+    assert client.get("/api/results/outbox").get_json()["results"] == []

@@ -423,6 +423,90 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 
 ---
 
+## rtsp/streaming/snapshot_capture.py
+
+- **Does not touch `GCP_REFERENCE_PATH`.** The older `api_stream_snapshot` overwrites the reference
+  on every call, which is right for one local user but wrong once several people can open "Enter
+  GCP" at a station: a later click would replace the frame an earlier user is still marking. Each
+  capture is instead stored full-resolution as `recordings/snapshots/{snapshotId}.jpg`; applying
+  GCPs (a later feature) will copy the named snapshot to `GCP_REFERENCE_PATH`.
+- **Only the newest `SNAPSHOT_KEEP_COUNT = 5` are kept**, which bounds disk use and is enough for
+  one marking session per station.
+- **The frame sent is scaled down, never up**, with `INTER_AREA` at JPEG quality
+  `SNAPSHOT_SENT_JPEG_QUALITY = 75`. At 1920 px wide that was about 300 to 400 KB for a 2592×1944
+  frame, which uploads in about a second on a 4 Mbps link. The headers give both sizes so a click on
+  the sent picture can be scaled back to the stored frame.
+- **Width limits 320 to 8192** (`SNAPSHOT_MIN_WIDTH_PX`, `SNAPSHOT_MAX_WIDTH_PX`) reject nonsense
+  from the platform with a 400 instead of producing a tiny or enormous picture.
+- **A stale or unreadable preview is a 503**, as in `api_stream_snapshot`. The preview file is
+  rewritten by ffmpeg about once a second, so a read can rarely catch it half written; the caller
+  asks again.
+
+## rtsp/streaming/station_state.py
+
+- **What it is for:** the box runs unattended, and until now its settings lived only in the memory of
+  one session, started by a person clicking Start. `station_state.json` holds the camera address, clip
+  length, pipeline config (GCPs, AOI, lens position, water level) and whether processing was running,
+  so the app can resume after a reboot or power cut and so a remote GCP apply has a camera address to
+  start with.
+- **Written on every successful start** (local or remote) and marked `running: false` by
+  `api_stream_stop`, so an operator's stop is not undone by the next boot, while a crash or power cut
+  (which never reaches the stop route) leaves `running: true` and is resumed.
+- **Atomic write** (temporary file plus `os.replace`): a power cut mid-write must leave the old file,
+  not a half-written one that would stop the app resuming.
+- **It contains the camera password** inside `rtsp_url`. That is how the local UI already uses it
+  (the URL is typed there), and the box is a locked-down single-purpose machine; do not copy
+  `recordings/` off the box or into a bug report.
+- **Not saved:** the sensor settings. A resumed session uses the saved `h_a`, which was already
+  overwritten from the sensor when the session first started.
+
+## rtsp/streaming/gcp_apply.py
+
+- **Builds the config the pipeline already reads** (`frame_width`, `frame_height`, `gcps.src/dst/z_0/
+  h_ref`, `lens_position`, `h_a`, `aoi_corners`), the same shape `buildStreamConfig` makes in the local
+  UI, so `quasi-v2` is untouched.
+- **Pixels are scaled to the stored frame, not the sent picture.** The user marked GCPs on a smaller
+  picture; the pipeline and the camera-moved check work on the full frame stored under `snapshotId`.
+  Each coordinate is multiplied by source width over picture width (and likewise for height) and rounded
+  to 2 decimals, as the UI does. A picture whose shape differs from the stored frame by more than 1
+  percent is refused: it would mean the user marked a different frame.
+- **`water_surface_elevation` is used for `z_0`, `h_ref` and `h_a`**, as the local UI does with its
+  manual water level. The sensor path is not used by this flow.
+- **`snapshot_id` must be 32 lowercase hex characters** before it is turned into a file name, so a
+  crafted id cannot read another path.
+- **Everything is validated before anything is changed** (reference image, saved state, running
+  session), so a 400 or 404 leaves the box as it was.
+
+## rtsp/streaming/results_outbox.py
+
+- **A directory of one JSON file per result** (`recordings/results_outbox/{resultId}.json`), written
+  atomically, deleted on acknowledgement. Files, not memory, so a result survives a restart and a long
+  offline period.
+- **Capped at 10 000** (`RESULTS_OUTBOX_MAX_COUNT`, about 7 days at one result a minute); the oldest are
+  dropped first. The cap bounds disk use on a box whose link has been down for a long time.
+- **`camera_moved`** is reported when the fitness check judged the clip `invalid`: the processor already
+  skips PIV then and records null speeds. Clips rejected by the integrity check produce no result and
+  nothing is reported, as before.
+- **Written by `processor._queue_result_for_report_or_log`**, which logs and continues if the disk write
+  fails: a full disk must not stop measurements being taken.
+- **No discharge yet.** `Q_m3s` is computed only when the config has a `transect`, which no screen
+  collects, and the processor's result dict has never carried it.
+
+## rtsp/app_stream.py (session launch, apply and outbox routes)
+
+- **`_launch_session` is the old body of `api_stream_start`, moved unchanged** so the local route, the
+  remote GCP apply and the boot resume start a session the same way. It also writes
+  `station_state.json`.
+- **`_apply_pipeline_config` order:** check that processing can run (camera address saved, ffmpeg
+  present, not mid-stop) first, then install the reference image, then swap the config or start. A
+  running session's config is replaced under `session_lock`; the processor reads it per clip, so a clip
+  already being processed finishes with the old one.
+- **`_resume_saved_session` runs only from `__main__`**, before the server starts, so importing the
+  module (tests) never starts a session.
+- **`tests/conftest.py::isolate_station_files`** points the state file and the outbox at a temporary
+  directory for every test, so no test writes `running: true` where a developer's next app start would
+  resume it.
+
 ## rtsp/streaming/snapshot_recorder.py
 
 Record-button thread: cuts `SNAPSHOT_CLIP_COUNT` clip(s) from the always-on recorder's buffer after
@@ -972,9 +1056,79 @@ behave alike; keep the two in step when either changes.
   leave the box.
 - **Injected clock.** `current_time` defaults to the system clock; tests pass a fixed time.
 
+## agent/pravah_agent/services/snapshot_upload_service.py
+
+- **The picture goes over HTTPS, the request over MQTT.** A full camera frame (886 KB measured on
+  the Rishikesh camera at 2592×1944) is far over IoT Core's 128 KB message limit, and chunking it
+  would cap throughput near the per-connection limit. The upload is one POST to the platform with
+  the request's one-time token. See the Snapshot section of `docs/MQTT_CONTRACT.md`.
+- **The upload address is never read from the message.** The service builds it from
+  `PRAVAH_PLATFORM_BASE_URL`, so a forged or replayed MQTT message cannot make the box send a
+  camera picture to another host. The request carries only `requestId`, `uploadToken` and
+  `maxWidth`.
+- **The platform connection is opened while the picture is captured** (`_PendingConnection`). On
+  cellular, DNS, TCP and TLS cost about 3 round trips, which is a large share of the 3-second
+  budget; overlapping them with the capture hides most of it. A capture that fails closes the
+  connection unused.
+- **Work runs on its own small thread pool** (`MAX_CONCURRENT_SNAPSHOTS = 2`), never in paho's
+  callback thread, so a slow capture or upload cannot stall the MQTT connection or a ping reply.
+  The platform sends one request per station at a time, so two workers are plenty.
+- **A failure is reported over MQTT** (`snapshot/reply`, status 503, 502 or 500) so the platform
+  answers the user at once instead of waiting out the timeout. A success sends no MQTT reply: the
+  upload is the answer. A late upload the platform refuses (404) is reported the same way and is
+  harmless.
+- **The upload token is never logged.**
+- **Disabled without `PRAVAH_PLATFORM_BASE_URL`.** The agent logs that snapshot requests are not
+  answered and still answers pings. The setting is optional so a box installed before this feature
+  keeps running after the code is updated.
+
+## agent/pravah_agent/services/gcp_apply_service.py
+
+- **A pure relay.** It renames the request's fields to the local app's (`snapshotId` to
+  `snapshot_id`, `gcps.pixels` to `gcp_pixels`, and so on) and hands them to
+  `POST /api/stream/gcps/apply`. All validation lives in the app (`gcp_apply.py`), so there is one set
+  of rules; a request with missing fields reaches the app and comes back as its 400.
+- **The app's HTTP status becomes the reply's `status`** (200, 400, 404, 503), anything else is 500.
+  A local app that is not running is 503, which the platform shows as "box cannot start".
+- **One worker.** Applies are serialised, so two requests cannot race to start processing.
+
+## agent/pravah_agent/services/results_report_service.py
+
+- **At-least-once delivery.** The app keeps each result in its outbox until the platform's
+  acknowledgement. The service polls the outbox every 5 s, publishes what is there, and publishes an
+  unacknowledged result again after 60 s. A QoS 1 PUBACK only means IoT Core took the message, not
+  that the platform stored it, so the acknowledgement is the only proof of delivery.
+- **The platform must tolerate duplicates** (it keys on `resultId`). A duplicate is expected whenever
+  an acknowledgement is lost or the app could not delete the result.
+- **A refused publish (disconnected) is retried on the next poll** instead of waiting out the 60 s,
+  so a result queued while offline goes out within about 5 s of the connection returning.
+- **Polling, not a shared directory.** The agent and the app are separate processes, and reading the
+  outbox over the app's HTTP API means the agent needs no path or file permissions.
+- **The acknowledgement handler does not call the app on paho's thread**: it uses a one-worker pool,
+  so a hung app cannot stall the MQTT connection.
+- **IoT policy first.** The box must be allowed to subscribe to `gcp/apply` and `results/ack` before
+  this agent version runs, or IoT Core refuses those subscriptions. Update the `pravah-box` policy in
+  AWS, then deploy.
+
+## agent/pravah_agent/web_clients/local_app_client.py
+
+- **Talks to the LSPIV app on `127.0.0.1:5002`** (`POST /api/stream/snapshot/capture`), so the agent
+  does no image work and needs no OpenCV. 503 from the app means the camera has no recent frame.
+- **`apply_gcps` never raises**: an unreachable app is reported as a 503 outcome, because the platform
+  is waiting for a reply and must always get one. The two results calls do raise `LocalAppError`,
+  because their caller is a polling loop that retries anyway.
+
+## agent/pravah_agent/web_clients/platform_snapshot_uploader.py
+
+- **Plain `http.client`**, so the agent keeps its single dependency. `https` addresses are verified
+  against the system's certificate authorities. `open_connection` is separate from
+  `upload_snapshot` so the connection can be opened early.
+
 ## agent/pravah_agent/config/settings_loader.py
 
-- **All four settings are required at startup**, and a missing or blank one names its environment
+- **`PRAVAH_PLATFORM_BASE_URL` is optional** and must start with `https://` or `http://` (a trailing
+  slash is dropped). It is checked at startup so a typo is not found when a user clicks.
+- **The four IoT settings are required at startup**, and a missing or blank one names its environment
   variable. `__main__` logs it and exits with status 1.
 - **`PRAVAH_BOX_ID` must be a valid IoT thing name** (1–128 of `a-zA-Z0-9:_-`). It is the MQTT client
   ID and part of every topic, so a `+`, `#` or `/` would change what the box subscribes to. The IoT

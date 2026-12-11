@@ -23,6 +23,10 @@ IoT Core → **Security → Policies → Create policy** → *JSON* tab. Do this
 | `pravah-box` | [`box-policy.json`](box-policy.json) |
 | `pravah-platform` | [`platform-policy.json`](platform-policy.json) |
 
+When a feature adds topics, the policy documents here change. An existing policy must be edited
+in the console to match (IoT Core → Security → Policies → the policy → Create new version, set as
+active); a box does not receive a new kind of message until it is.
+
 In each, replace `REGION` and `ACCOUNT_ID` with your values before saving. Leave
 `${iot:Connection.Thing.ThingName}` exactly as it is. IoT Core fills it in per
 connection, which is what restricts each box to its own topics.

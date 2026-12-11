@@ -7,6 +7,9 @@ from streaming.config import (
     PREVIEW_PATH,
     GCP_REFERENCE_PATH,
     SNAPSHOT_CLIP_COUNT,
+    SNAPSHOT_MIN_WIDTH_PX,
+    SNAPSHOT_MAX_WIDTH_PX,
+    SNAPSHOT_DIR,
     ensure_dirs,
     _check_ffmpeg,
     _check_desktop_writable,
@@ -14,6 +17,8 @@ from streaming.config import (
 
 import dataclasses
 import json
+import os
+import shutil
 import threading
 import time
 import uuid
@@ -34,6 +39,10 @@ from streaming.session import (
 from streaming.recorder import get_camera_recorder
 from streaming.clip_manifest import mask_url_password, read_video_stream_info
 from streaming.snapshot_recorder import _run_snapshot_recording
+from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
+from streaming.station_state import load_station_state, mark_station_stopped, save_station_state
+from streaming.gcp_apply import GcpApplyError, build_pipeline_config
+from streaming.results_outbox import acknowledge_result, list_unreported_results
 from streaming.batch_recorder import _recorder_thread
 from streaming.processor import _processor_thread
 from streaming.clip_queue import discard_queued_clips
@@ -131,6 +140,13 @@ def api_stream_start():
             sensor_fallback_reason = str(e)
             _slog(f"Sensor fallback ({e}), using manual h_a={config.get('h_a')}")
 
+    session_id = _launch_session(
+        rtsp_url, batch_duration_s, config, sensor_fallback, sensor_fallback_reason
+    )
+    return jsonify({"ok": True, "session_id": session_id})
+
+
+def _launch_session(rtsp_url, batch_duration_s, config, sensor_fallback=False, sensor_fallback_reason=None):
     config.setdefault("use_stabilization", False)
 
     session_id = uuid.uuid4().hex[:8]
@@ -177,8 +193,9 @@ def api_stream_start():
     recorder.start()
     processor.start()
 
+    save_station_state(rtsp_url, batch_duration_s, config, running=True)
     _slog(f"Session {session_id} started — batch_duration={batch_duration_s}s")
-    return jsonify({"ok": True, "session_id": session_id})
+    return session_id
 
 
 @app.route("/api/stream/stop", methods=["POST"])
@@ -196,6 +213,7 @@ def api_stream_stop():
     if stop_event is not None:
         stop_event.set()
 
+    mark_station_stopped()
     _slog("Stop requested by client")
     return jsonify({"ok": True})
 
@@ -362,6 +380,93 @@ def api_stream_snapshot():
     return Response(jpeg, mimetype="image/jpeg")
 
 
+@app.route("/api/stream/snapshot/capture", methods=["POST"])
+def api_stream_snapshot_capture():
+    body = request.get_json(silent=True) or {}
+    max_width_px = body.get("max_width_px")
+    if (not isinstance(max_width_px, int) or isinstance(max_width_px, bool)
+            or not SNAPSHOT_MIN_WIDTH_PX <= max_width_px <= SNAPSHOT_MAX_WIDTH_PX):
+        return jsonify({"ok": False, "error": (
+            f"max_width_px must be an integer from {SNAPSHOT_MIN_WIDTH_PX} to {SNAPSHOT_MAX_WIDTH_PX}")}), 400
+    if not _preview_is_fresh():
+        return jsonify({"ok": False, "error": "no recent frame from camera"}), 503
+    try:
+        snapshot = capture_gcp_snapshot(max_width_px)
+    except SnapshotUnavailableError as failure:
+        return jsonify({"ok": False, "error": str(failure)}), 503
+    response = Response(snapshot.sent_jpeg, mimetype="image/jpeg")
+    response.headers["X-Snapshot-Id"] = snapshot.snapshot_id
+    response.headers["X-Source-Width"] = str(snapshot.source_width_px)
+    response.headers["X-Source-Height"] = str(snapshot.source_height_px)
+    response.headers["X-Image-Width"] = str(snapshot.image_width_px)
+    response.headers["X-Image-Height"] = str(snapshot.image_height_px)
+    return response
+
+
+@app.route("/api/stream/gcps/apply", methods=["POST"])
+def api_stream_gcps_apply():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
+    try:
+        pipeline_config = build_pipeline_config(body)
+        _apply_pipeline_config(pipeline_config, body["snapshot_id"])
+    except GcpApplyError as failure:
+        return jsonify({"ok": False, "error": failure.reason}), failure.status
+    return jsonify({"ok": True})
+
+
+def _apply_pipeline_config(pipeline_config, snapshot_id):
+    with session_lock:
+        session_status = session["status"]
+        running_rtsp_url = session["rtsp_url"]
+        running_batch_duration_s = session["batch_duration_s"]
+    if session_status == "stopping":
+        raise GcpApplyError(503, "the session is stopping; try again shortly")
+    saved_state = load_station_state()
+    if session_status != "running":
+        if saved_state is None:
+            raise GcpApplyError(503, "no camera address is saved on the box")
+        if not _check_ffmpeg():
+            raise GcpApplyError(503, "ffmpeg not found on the box")
+
+    _install_gcp_reference(snapshot_id)
+    if session_status == "running":
+        with session_lock:
+            session["_pipeline_config"] = pipeline_config
+        save_station_state(running_rtsp_url, running_batch_duration_s, pipeline_config, running=True)
+        _slog(f"GCPs from snapshot {snapshot_id} applied to the running session")
+        return
+    try:
+        _launch_session(saved_state["rtsp_url"], saved_state["batch_duration_s"], pipeline_config)
+    except OSError as failure:
+        raise GcpApplyError(503, f"could not start processing: {failure}") from failure
+
+
+def _install_gcp_reference(snapshot_id):
+    stored_snapshot = SNAPSHOT_DIR / f"{snapshot_id}.jpg"
+    GCP_REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary_reference = GCP_REFERENCE_PATH.with_suffix(".tmp")
+    try:
+        shutil.copyfile(stored_snapshot, temporary_reference)
+        os.replace(temporary_reference, GCP_REFERENCE_PATH)
+    except OSError as failure:
+        raise GcpApplyError(404, "the box no longer holds that snapshot") from failure
+
+
+@app.route("/api/results/outbox", methods=["GET"])
+def api_results_outbox_list():
+    limit = request.args.get("limit", default=20, type=int)
+    return jsonify({"results": list_unreported_results(max(1, min(limit, 100)))})
+
+
+@app.route("/api/results/outbox/<result_id>", methods=["DELETE"])
+def api_results_outbox_acknowledge(result_id):
+    if not acknowledge_result(result_id):
+        return jsonify({"ok": False, "error": "unknown result"}), 404
+    return jsonify({"ok": True})
+
+
 @app.route("/api/stream/live", methods=["GET"])
 def api_stream_live():
     rtsp_url = request.args.get("rtsp_url", "").strip()
@@ -425,8 +530,25 @@ def api_sensor_ports():
     return jsonify({"ports": list_com_ports()})
 
 
+def _resume_saved_session():
+    saved_state = load_station_state()
+    if saved_state is None or not saved_state.get("running"):
+        return
+    if not _check_ffmpeg():
+        _slog("Saved session not resumed: ffmpeg not found")
+        return
+    try:
+        _launch_session(
+            saved_state["rtsp_url"], saved_state["batch_duration_s"], saved_state["pipeline_config"]
+        )
+        _slog("Saved session resumed after restart")
+    except OSError as failure:
+        _slog(f"Saved session not resumed: {failure}")
+
+
 if __name__ == "__main__":
     ensure_dirs()
+    _resume_saved_session()
     banner = "\n".join([
         "",
         "================================================",
