@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from pravah_agent.config.agent_settings import AgentSettings
 
 THING_NAME_PATTERN = re.compile(r"[a-zA-Z0-9:_-]{1,128}")
+LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 
 
 class AgentSettingsError(Exception):
@@ -29,6 +30,10 @@ def load_agent_settings(environment: Mapping[str, str]) -> AgentSettings:
         if address.scheme not in ("http", "https") or not address.hostname:
             raise AgentSettingsError(
                 "PRAVAH_PLATFORM_BASE_URL must be a web address starting with https:// or http://"
+            )
+        if address.scheme == "http" and address.hostname not in LOCAL_HOSTNAMES:
+            raise AgentSettingsError(
+                "PRAVAH_PLATFORM_BASE_URL must use https:// unless it points at this machine"
             )
     return settings
 

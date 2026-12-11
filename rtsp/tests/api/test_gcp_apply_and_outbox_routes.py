@@ -26,7 +26,7 @@ def environment(monkeypatch, tmp_path):
     monkeypatch.setattr(app_stream, "_check_ffmpeg", lambda: True)
     launches = []
 
-    def record_launch(rtsp_url, batch_duration_s, config, *rest):
+    def record_launch(rtsp_url, batch_duration_s, config, *rest, gcp_candidate=None):
         launches.append((rtsp_url, batch_duration_s, config))
         return "abcd1234"
 
@@ -171,3 +171,38 @@ def test_deleting_a_result_acknowledges_it_once(client, clean_state):
     assert client.delete(f"/api/results/outbox/{result_id}").status_code == 200
     assert client.delete(f"/api/results/outbox/{result_id}").status_code == 404
     assert client.get("/api/results/outbox").get_json()["results"] == []
+
+
+def test_applying_to_a_running_session_keeps_the_old_config_as_a_fallback(client, clean_state, environment):
+    set_session("running")
+    with session_lock:
+        session["_pipeline_config"] = STORED_CONFIG
+
+    client.post("/api/stream/gcps/apply", json=apply_body())
+
+    with session_lock:
+        candidate = session["_gcp_candidate"]
+    assert candidate["previous_pipeline_config"] == STORED_CONFIG
+    assert load_station_state()["gcp_candidate"] == candidate
+
+
+def test_applying_again_before_proof_keeps_the_last_proven_config_as_the_fallback(client, clean_state, environment):
+    set_session("running")
+    with session_lock:
+        session["_pipeline_config"] = STORED_CONFIG
+
+    client.post("/api/stream/gcps/apply", json=apply_body(water_surface_elevation=1.0))
+    client.post("/api/stream/gcps/apply", json=apply_body(water_surface_elevation=2.0))
+
+    with session_lock:
+        assert session["_gcp_candidate"]["previous_pipeline_config"] == STORED_CONFIG
+        assert session["_pipeline_config"]["h_a"] == 2.0
+
+
+def test_a_first_ever_config_has_nothing_to_fall_back_to(client, clean_state, environment):
+    set_session("running")
+
+    client.post("/api/stream/gcps/apply", json=apply_body())
+
+    with session_lock:
+        assert session["_gcp_candidate"] is None

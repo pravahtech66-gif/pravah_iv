@@ -42,6 +42,7 @@ from streaming.snapshot_recorder import _run_snapshot_recording
 from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
 from streaming.station_state import load_station_state, mark_station_stopped, save_station_state
 from streaming.gcp_apply import GcpApplyError, build_pipeline_config
+from streaming.gcp_candidate import keep_previous_reference_for_candidate, new_gcp_candidate
 from streaming.results_outbox import acknowledge_result, list_unreported_results
 from streaming.batch_recorder import _recorder_thread
 from streaming.processor import _processor_thread
@@ -146,7 +147,9 @@ def api_stream_start():
     return jsonify({"ok": True, "session_id": session_id})
 
 
-def _launch_session(rtsp_url, batch_duration_s, config, sensor_fallback=False, sensor_fallback_reason=None):
+def _launch_session(
+    rtsp_url, batch_duration_s, config, sensor_fallback=False, sensor_fallback_reason=None, gcp_candidate=None
+):
     config.setdefault("use_stabilization", False)
 
     session_id = uuid.uuid4().hex[:8]
@@ -182,6 +185,7 @@ def _launch_session(rtsp_url, batch_duration_s, config, sensor_fallback=False, s
             "_output_dir": output_dir,
             "_audit_dir": audit_dir,
             "_pipeline_config": config,
+            "_gcp_candidate": gcp_candidate,
         })
 
     recorder = threading.Thread(
@@ -193,7 +197,7 @@ def _launch_session(rtsp_url, batch_duration_s, config, sensor_fallback=False, s
     recorder.start()
     processor.start()
 
-    save_station_state(rtsp_url, batch_duration_s, config, running=True)
+    save_station_state(rtsp_url, batch_duration_s, config, running=True, gcp_candidate=gcp_candidate)
     _slog(f"Session {session_id} started — batch_duration={batch_duration_s}s")
     return session_id
 
@@ -421,6 +425,8 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
         session_status = session["status"]
         running_rtsp_url = session["rtsp_url"]
         running_batch_duration_s = session["batch_duration_s"]
+        running_pipeline_config = session["_pipeline_config"]
+        running_candidate = session["_gcp_candidate"]
     if session_status == "stopping":
         raise GcpApplyError(503, "the session is stopping; try again shortly")
     saved_state = load_station_state()
@@ -430,15 +436,36 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
         if not _check_ffmpeg():
             raise GcpApplyError(503, "ffmpeg not found on the box")
 
+    if session_status == "running":
+        previous_pipeline_config, unproven_candidate = running_pipeline_config, running_candidate
+    else:
+        previous_pipeline_config = saved_state["pipeline_config"]
+        unproven_candidate = saved_state.get("gcp_candidate")
+    if unproven_candidate:
+        gcp_candidate = {
+            "id": new_gcp_candidate({})["id"],
+            "previous_pipeline_config": unproven_candidate["previous_pipeline_config"],
+        }
+    elif previous_pipeline_config:
+        gcp_candidate = new_gcp_candidate(previous_pipeline_config)
+        keep_previous_reference_for_candidate()
+    else:
+        gcp_candidate = None
+
     _install_gcp_reference(snapshot_id)
     if session_status == "running":
         with session_lock:
             session["_pipeline_config"] = pipeline_config
-        save_station_state(running_rtsp_url, running_batch_duration_s, pipeline_config, running=True)
+            session["_gcp_candidate"] = gcp_candidate
+        save_station_state(
+            running_rtsp_url, running_batch_duration_s, pipeline_config, running=True, gcp_candidate=gcp_candidate
+        )
         _slog(f"GCPs from snapshot {snapshot_id} applied to the running session")
         return
     try:
-        _launch_session(saved_state["rtsp_url"], saved_state["batch_duration_s"], pipeline_config)
+        _launch_session(
+            saved_state["rtsp_url"], saved_state["batch_duration_s"], pipeline_config, gcp_candidate=gcp_candidate
+        )
     except OSError as failure:
         raise GcpApplyError(503, f"could not start processing: {failure}") from failure
 
@@ -539,7 +566,8 @@ def _resume_saved_session():
         return
     try:
         _launch_session(
-            saved_state["rtsp_url"], saved_state["batch_duration_s"], saved_state["pipeline_config"]
+            saved_state["rtsp_url"], saved_state["batch_duration_s"], saved_state["pipeline_config"],
+            gcp_candidate=saved_state.get("gcp_candidate"),
         )
         _slog("Saved session resumed after restart")
     except OSError as failure:

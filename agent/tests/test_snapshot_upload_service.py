@@ -49,7 +49,7 @@ def deliver_and_wait(local_app, platform, request_payload):
     executor = ThreadPoolExecutor(max_workers=2)
     SnapshotUploadService(
         mqtt_client, BOX_ID,
-        LocalAppClient(local_app.base_url), PlatformSnapshotUploader(platform.base_url), executor,
+        LocalAppClient(local_app.base_url), PlatformSnapshotUploader(platform.base_url, BOX_ID), executor,
     )
     mqtt_client.deliver_message(REQUEST_TOPIC, json.dumps(request_payload))
     executor.shutdown(wait=True)
@@ -77,7 +77,7 @@ def test_a_request_captures_the_snapshot_and_uploads_it_with_the_token(servers):
     assert captured_path == "/api/stream/snapshot/capture"
     assert json.loads(captured_body) == {"max_width_px": 1280}
     upload_path, upload_headers, upload_body = platform.recorded_requests[0]
-    assert upload_path == "/api/box/snapshots/req%201"
+    assert upload_path == f"/api/boxes/{BOX_ID}/snapshots/req%201"
     assert upload_headers["Authorization"] == "Bearer secret-token"
     assert upload_headers["Content-Type"] == "image/jpeg"
     assert upload_headers["X-Snapshot-Id"] == "abc123"
@@ -151,10 +151,30 @@ def test_a_message_that_is_not_json_is_ignored(servers):
     executor = ThreadPoolExecutor(max_workers=1)
     SnapshotUploadService(
         mqtt_client, BOX_ID,
-        LocalAppClient(local_app.base_url), PlatformSnapshotUploader(platform.base_url), executor,
+        LocalAppClient(local_app.base_url), PlatformSnapshotUploader(platform.base_url, BOX_ID), executor,
     )
 
     mqtt_client.deliver_message(REQUEST_TOPIC, "not json")
     executor.shutdown(wait=True)
 
     assert local_app.recorded_requests == []
+
+
+def test_a_request_older_than_the_limit_is_ignored(servers):
+    import datetime
+    local_app = servers(local_app_answers_with_snapshot)
+    mqtt_client = FakeIotMqttClient()
+    executor = ThreadPoolExecutor(max_workers=1)
+    now = datetime.datetime(2026, 12, 11, 10, 16, 30, tzinfo=datetime.timezone.utc)
+    SnapshotUploadService(
+        mqtt_client, BOX_ID, LocalAppClient(local_app.base_url),
+        PlatformSnapshotUploader("http://127.0.0.1:9", BOX_ID), executor, now_provider=lambda: now,
+    )
+
+    mqtt_client.deliver_message(REQUEST_TOPIC, json.dumps({
+        "requestId": "r1", "uploadToken": "t", "maxWidth": 1280, "sentAt": "2026-12-11T10:15:30.120Z",
+    }))
+    executor.shutdown(wait=True)
+
+    assert local_app.recorded_requests == []
+    assert mqtt_client.published_messages == []

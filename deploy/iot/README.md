@@ -92,3 +92,14 @@ curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/b
   to subscribe.
 - IoT Core → **Monitor** and CloudWatch Logs (after enabling logging under
   **Settings → Logs**, level *Warning*) show policy denials.
+
+## Rollout checklist for a new agent version
+
+1. Update the `pravah-box` and `pravah-platform` policies in AWS from `box-policy.json` and
+   `platform-policy.json` and make the new version the default. Without this, IoT Core silently
+   refuses the new subscriptions and the box looks fine but never answers snapshot, GCP or results
+   messages.
+2. Set `PRAVAH_PLATFORM_BASE_URL` (an `https://` address) in `/etc/pravah/agent.env` on the box.
+3. Deploy the agent and restart `pravah-agent`.
+4. In the IoT Core **MQTT test client**, subscribe to `pravah/boxes/<thing name>/#` and confirm the
+   box answers a ping before testing the other messages.

@@ -18,7 +18,8 @@ def queue_result_for_report(result: dict, water_surface_elevation: Optional[floa
         "resultId": result_id,
         "batch": result["batch"],
         "measuredAt": measured_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
-        "status": "camera_moved" if result.get("fitness_status") == "invalid" else "ok",
+        "status": result.get("report_status")
+        or ("camera_moved" if result.get("fitness_status") == "invalid" else "ok"),
         "meanSpeed": result.get("mean_speed"),
         "medianSpeed": result.get("median_speed"),
         "maxSpeed": result.get("max_speed"),

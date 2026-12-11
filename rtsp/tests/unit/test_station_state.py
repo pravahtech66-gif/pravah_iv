@@ -12,6 +12,7 @@ def test_saved_state_is_loaded_back():
         "batch_duration_s": 60,
         "pipeline_config": PIPELINE_CONFIG,
         "running": True,
+        "gcp_candidate": None,
     }
 
 

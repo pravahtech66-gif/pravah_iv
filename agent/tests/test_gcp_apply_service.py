@@ -1,3 +1,4 @@
+import datetime
 import json
 from concurrent.futures import ThreadPoolExecutor
 
@@ -11,6 +12,8 @@ from pravah_agent.web_clients.local_app_client import LocalAppClient
 BOX_ID = "pravah-test-box-01"
 REQUEST_TOPIC = f"pravah/boxes/{BOX_ID}/gcp/apply"
 REPLY_TOPIC = f"pravah/boxes/{BOX_ID}/gcp/reply"
+
+JUST_AFTER_SENT = datetime.datetime(2026, 12, 11, 10, 15, 31, tzinfo=datetime.timezone.utc)
 
 GCP_APPLY_REQUEST = {
     "requestId": "5d1c6c0e",
@@ -45,7 +48,7 @@ def local_app():
 def deliver_and_wait(local_app_base_url, request_payload):
     mqtt_client = FakeIotMqttClient()
     executor = ThreadPoolExecutor(max_workers=1)
-    GcpApplyService(mqtt_client, BOX_ID, LocalAppClient(local_app_base_url), executor)
+    GcpApplyService(mqtt_client, BOX_ID, LocalAppClient(local_app_base_url), executor, lambda: JUST_AFTER_SENT)
     mqtt_client.deliver_message(REQUEST_TOPIC, json.dumps(request_payload))
     executor.shutdown(wait=True)
     return mqtt_client
@@ -138,6 +141,20 @@ def test_a_message_that_is_not_json_is_ignored(local_app):
     GcpApplyService(mqtt_client, BOX_ID, LocalAppClient(app.base_url), executor)
 
     mqtt_client.deliver_message(REQUEST_TOPIC, "not json")
+    executor.shutdown(wait=True)
+
+    assert app.recorded_requests == []
+    assert mqtt_client.published_messages == []
+
+
+def test_a_request_older_than_the_limit_is_ignored(local_app):
+    app = local_app(200, b'{"ok": true}')
+    mqtt_client = FakeIotMqttClient()
+    executor = ThreadPoolExecutor(max_workers=1)
+    now = datetime.datetime(2026, 12, 11, 10, 16, 30, tzinfo=datetime.timezone.utc)
+    GcpApplyService(mqtt_client, BOX_ID, LocalAppClient(app.base_url), executor, lambda: now)
+
+    mqtt_client.deliver_message(REQUEST_TOPIC, json.dumps(GCP_APPLY_REQUEST))
     executor.shutdown(wait=True)
 
     assert app.recorded_requests == []

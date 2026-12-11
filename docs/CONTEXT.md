@@ -492,6 +492,25 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **No discharge yet.** `Q_m3s` is computed only when the config has a `transect`, which no screen
   collects, and the processor's result dict has never carried it.
 
+## rtsp/streaming/gcp_candidate.py
+
+- **A newly applied GCP set is a candidate until one clip is measured with it.** The apply reply means
+  "read, validated and installed", not "the algorithm accepts it": the camera fit runs inside
+  `piv.run_pipeline`, on the next clip, minutes later. So the previous config and reference picture are
+  kept, and if `run_pipeline` raises on the first clip measured with the candidate, the box puts the
+  previous ones back and queues a `gcp_rejected` report. A successful measurement confirms the
+  candidate and drops the fallback.
+- **Only an exception from `run_pipeline` rejects.** `camera_moved` (fitness invalid) and the
+  pipeline timeout do not: the first is the camera, not the GCPs, and the second may be load.
+- **Each candidate has an id and the processor acts only on the id it started the clip with**, so a
+  clip that began before a new apply cannot confirm or reject the newer candidate.
+- **Applying again before proof keeps the last proven config as the fallback**, not the unproven one.
+  The previous reference picture is copied only when a fresh candidate begins, for the same reason.
+- **The candidate is stored in `station_state.json`**, so a reboot between apply and the first clip
+  still knows what to fall back to.
+- **No fallback for the very first GCP set**: with no previous config there is nothing to go back to,
+  so a failing first set behaves as before (each clip errors in the log).
+
 ## rtsp/app_stream.py (session launch, apply and outbox routes)
 
 - **`_launch_session` is the old body of `api_stream_start`, moved unchanged** so the local route, the

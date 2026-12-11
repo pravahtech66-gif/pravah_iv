@@ -1,3 +1,4 @@
+import datetime
 import http.client
 import json
 import logging
@@ -7,6 +8,7 @@ from typing import Callable, Optional
 
 from pravah_agent.datamodels.snapshot_request_message import SnapshotRequestMessage
 from pravah_agent.iot.iot_mqtt_client import IotMqttClient
+from pravah_agent.services.request_freshness import MAX_REQUEST_AGE_SECONDS, request_is_stale
 from pravah_agent.web_clients.local_app_client import LocalAppClient, SnapshotCaptureError
 from pravah_agent.web_clients.platform_snapshot_uploader import (
     PlatformConnection,
@@ -29,7 +31,9 @@ class SnapshotUploadService:
         local_app_client: LocalAppClient,
         snapshot_uploader: PlatformSnapshotUploader,
         executor: Optional[ThreadPoolExecutor] = None,
+        now_provider: Callable[[], datetime.datetime] = lambda: datetime.datetime.now(datetime.timezone.utc),
     ):
+        self._now_provider = now_provider
         self._mqtt_client = mqtt_client
         self._local_app_client = local_app_client
         self._snapshot_uploader = snapshot_uploader
@@ -43,6 +47,9 @@ class SnapshotUploadService:
     def _accept_snapshot_request(self, topic: str, payload: bytes) -> None:
         request = _read_snapshot_request(topic, payload)
         if request is None:
+            return
+        if request_is_stale(request.sent_at, self._now_provider):
+            log.warning("Ignoring snapshot request %s: it is older than %d seconds", request.request_id, MAX_REQUEST_AGE_SECONDS)
             return
         self._executor.submit(self._upload_snapshot, request)
 
@@ -123,7 +130,8 @@ def _read_snapshot_request(topic: str, payload: bytes) -> Optional[SnapshotReque
     if not isinstance(max_width_px, int) or isinstance(max_width_px, bool):
         log.warning("Ignoring snapshot request %s: maxWidth is not a whole number", request_id)
         return None
-    return SnapshotRequestMessage(request_id, upload_token, max_width_px)
+    sent_at = request_body.get("sentAt")
+    return SnapshotRequestMessage(request_id, upload_token, max_width_px, sent_at if isinstance(sent_at, str) else None)
 
 
 def _log_failure_reply_outcome(request_id: str, publish_result: Future) -> None:

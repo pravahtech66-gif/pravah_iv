@@ -31,7 +31,7 @@ def main() -> None:
             mqtt_client,
             settings.box_id,
             local_app_client,
-            PlatformSnapshotUploader(settings.platform_base_url),
+            PlatformSnapshotUploader(settings.platform_base_url, settings.box_id),
         )
     else:
         log.info("PRAVAH_PLATFORM_BASE_URL is not set: snapshot requests are not answered")

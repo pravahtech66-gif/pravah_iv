@@ -23,7 +23,12 @@ that name and only on its own topics, so one box's certificate is useless for an
 pravah/boxes/{boxId}/{feature}/{direction}
 ```
 
-All messages are UTF-8 JSON, camelCase, published at QoS 1. Timestamps are ISO-8601 in UTC
+All messages are UTF-8 JSON, camelCase, published at QoS 1. The box connects with a clean session, so
+a message sent while it was offline is not kept for it. QoS 1 can still deliver a message twice, or late
+after a reconnect, so a box ignores a snapshot or GCP request whose `sentAt` is more than 15 seconds
+old: the platform has already given up on it. A request with no readable `sentAt` is processed. A GCP
+request delivered twice is applied twice; the second changes nothing, because the same points are
+installed again. Timestamps are ISO-8601 in UTC
 with a trailing `Z`, with any number of fractional-second digits (the box agent sends
 milliseconds, the platform's Java clock up to microseconds). A receiver ignores fields it does
 not use.
@@ -57,7 +62,7 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
 
 - `requestId` is copied from the request unchanged, as a string. The platform sends a UUID and
   matches replies on it.
-- `sentAt` is informational. The box does not read it.
+- `sentAt` is informational for ping. The box does not read it.
 - `status` is always `200`. A box that is down sends nothing, and the platform reports the
   silence itself.
 - `boxTime` is the box's own clock when it handled the request.
@@ -108,10 +113,10 @@ Topic: `pravah/boxes/{boxId}/snapshot/request`
 }
 ```
 
-- `uploadToken` is a random secret for this request and this box only. It is valid for about
-  10 seconds and accepted once. The box sends it back as the upload's bearer token and never logs it.
+- `uploadToken` is a random secret for this request and this box only. It is valid for the
+  platform's snapshot timeout (`IOT_SNAPSHOT_TIMEOUT_SECONDS`, default 3 seconds) and accepted once. The box sends it back as the upload's bearer token and never logs it.
 - `maxWidth` is the widest picture wanted, in pixels, from 320 to 8192. The box scales down
-  keeping the aspect ratio, never up. Absent means 1920. The platform sets it per station.
+  keeping the aspect ratio, never up. Absent means 1920. The platform sets it globally (`IOT_SNAPSHOT_MAX_WIDTH`).
 - A request without a `requestId` or `uploadToken`, with a `maxWidth` that is not a whole
   number, or that is not valid JSON, gets no reply.
 
@@ -121,7 +126,7 @@ The box builds the address from its own `PRAVAH_PLATFORM_BASE_URL` setting. The 
 no address, so a forged message cannot send the picture elsewhere.
 
 ```
-POST {platformBaseUrl}/api/box/snapshots/{requestId}
+POST {platformBaseUrl}/api/boxes/{boxId}/snapshots/{requestId}
 Authorization: Bearer {uploadToken}
 Content-Type: image/jpeg
 X-Snapshot-Id: 3f9c...
@@ -230,7 +235,8 @@ Topic: `pravah/boxes/{boxId}/gcp/reply`
 | `POST /api/stations/{stationId}/gcps` | A site admin, from the console (session cookie) | The station it serves, at the admin's own site |
 
 The body is the request above without `requestId` and `sentAt`. Statuses 200 and 400 pass through,
-404 is `snapshot_expired`, 503 is `box_cannot_start`, and no reply within 15 seconds is a 504
+404 is `snapshot_expired`, 503 is `box_cannot_start`, and no reply within the platform's GCP timeout
+(`IOT_GCP_APPLY_TIMEOUT_SECONDS`, default 5 seconds) is a 504
 `box_not_responding`. A second apply for a station while one is in flight is a 409
 `gcp_apply_in_progress`. The platform does not keep the GCPs; the box does.
 
@@ -264,6 +270,10 @@ Topic: `pravah/boxes/{boxId}/results/report`
   report with the same one.
 - `status` is `ok` for a measurement, or `camera_moved` when the clip was judged unfit and the
   algorithm was skipped; the speeds are then `null` and the station needs its GCPs entered again.
+  `gcp_rejected` means the GCPs applied most recently made the algorithm fail on a clip, so the box
+  went back to the previous GCPs and reference picture; `fitnessReasons` holds the failure text,
+  the speeds are `null`, and `waterSurfaceElevation` is the previous set's. The platform should tell
+  the user the new points do not work. The apply call itself was already answered 200.
 - Speeds are surface speeds in metres per second. `fitnessStatus` is `ok`, `low_confidence` or
   `invalid`, and `fitnessScore` and `fitnessReasons` explain it. Any of the three may be `null`
   when the fitness check could not run.
@@ -278,8 +288,9 @@ Topic: `pravah/boxes/{boxId}/results/ack`
 { "resultId": "a2f0c3b4d5e64718a9b0c1d2e3f40516" }
 ```
 
-Sent after the platform has stored the result, and again for a duplicate. The box then deletes
-it. Until then the box resends it about once a minute. A box keeps at most 10 000 unacknowledged
+Sent after the platform has stored the result, and again for a duplicate. A report that can never
+be stored (it fails the platform's range checks) is also acknowledged, and logged on the platform
+side, so one malformed report cannot hold up the ones behind it. The box then deletes it. Until then the box resends it about once a minute. A box keeps at most 10 000 unacknowledged
 results and drops the oldest beyond that.
 
 ## IoT policies

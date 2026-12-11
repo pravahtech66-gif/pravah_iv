@@ -33,6 +33,7 @@ _SESSION_DEFAULTS: dict = {
     "_session_fps": 25.0,
     "_output_dir": None,
     "_pipeline_config": None,
+    "_gcp_candidate": None,
     "_save_next_batch": False,
 }
 

@@ -14,7 +14,8 @@ class SnapshotUploadError(Exception):
 
 
 class PlatformSnapshotUploader:
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, box_id: str):
+        self._box_id = box_id
         address = urlsplit(base_url)
         self._connection_class = (
             http.client.HTTPSConnection if address.scheme == "https" else http.client.HTTPConnection
@@ -35,7 +36,7 @@ class PlatformSnapshotUploader:
         upload_token: str,
         snapshot: CapturedSnapshot,
     ) -> None:
-        path = f"{self._path_prefix}/api/box/snapshots/{quote(request_id, safe='')}"
+        path = f"{self._path_prefix}/api/boxes/{quote(self._box_id, safe='')}/snapshots/{quote(request_id, safe='')}"
         headers = {
             "Authorization": f"Bearer {upload_token}",
             "Content-Type": "image/jpeg",
