@@ -12,6 +12,8 @@ from streaming.clip_integrity import check_clip_integrity
 from streaming.clip_fitness import assess_clip_fitness
 from streaming.clip_manifest import write_clip_manifest
 from streaming.video_files import _cleanup_file
+from streaming.results_outbox import queue_result_for_report
+from streaming.gcp_candidate import confirm_gcp_candidate, reject_gcp_candidate
 from piv import run_pipeline
 
 
@@ -22,6 +24,13 @@ def _assess_fitness_or_none(clip_path, config):
     except Exception as e:
         _slog(f"Fitness check unavailable ({type(e).__name__}) — running PIV without it")
         return None
+
+
+def _queue_result_for_report_or_log(result, config):
+    try:
+        queue_result_for_report(result, config.get("h_a"))
+    except OSError as e:
+        _slog(f"Batch {result['batch']}: could not queue the result for the platform ({e})")
 
 
 def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.Event) -> None:
@@ -36,6 +45,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
         with session_lock:
             output_dir = session["_output_dir"]
             config = copy.deepcopy(session["_pipeline_config"]) if session["_pipeline_config"] else None
+            gcp_candidate_id = session["_gcp_candidate"]["id"] if session["_gcp_candidate"] else None
             audit_dir = session["_audit_dir"]
             rtsp_url = session["rtsp_url"]
             duration_s = session["batch_duration_s"]
@@ -43,6 +53,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
 
         _slog(f"Processor woke up — batch={batch_idx}, path={batch_path.name}, config={'present' if config else 'MISSING'}")
 
+        pipeline_failure_text = None
         try:
             if config is None:
                 continue
@@ -77,6 +88,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                 }
                 with session_lock:
                     session["results"].append(result)
+                _queue_result_for_report_or_log(result, config)
                 _slog(f"Batch {batch_idx}: camera moved — recalibrate GCPs "
                       f"({'; '.join(fitness.reasons)}) — PIV skipped")
             else:
@@ -108,6 +120,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     _slog(f"Batch {batch_idx}: pipeline TIMED OUT after {_timeout}s — skipping")
                     job_state["cancel"] = True
                 elif _result_box[1] is not None:
+                    pipeline_failure_text = str(_result_box[1]) or type(_result_box[1]).__name__
                     raise _result_box[1]
                 else:
                     summary = _result_box[0]
@@ -123,6 +136,8 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     }
                     with session_lock:
                         session["results"].append(result)
+                    _queue_result_for_report_or_log(result, config)
+                    confirm_gcp_candidate(gcp_candidate_id)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")
 
             audit_mp4 = audit_dir / f"vid_{batch_idx + 1}.mp4" if audit_dir else None
@@ -133,6 +148,10 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
 
         except Exception as e:
             _slog(f"Batch {batch_idx}: pipeline error — {e}")
+            if pipeline_failure_text is not None and reject_gcp_candidate(
+                gcp_candidate_id, batch_idx, pipeline_failure_text
+            ):
+                _slog(f"Batch {batch_idx}: the new GCPs failed; the previous GCPs are back in use")
         finally:
             _cleanup_file(batch_path)
             with session_lock:
