@@ -1,7 +1,10 @@
 # Sequential mode (`rtsp_sequential/`)
 
-A copy of `rtsp/` that changes how the stream app records and stores things, for a box PC that must do nothing
-but run the algorithm. `rtsp/` is untouched. Everything below describes only what differs in `rtsp_sequential/`.
+A set of files laid over `rtsp/` that changes how the stream app records and stores things, for a box PC that must do nothing
+but run the algorithm. `rtsp/` is untouched. `rtsp_sequential/` holds only the files that differ from `rtsp/` (seven app files and the tests that
+differ); everything else comes from `rtsp/`. `python deploy/assemble_box_app.py <empty directory>` lays `rtsp_sequential/` over `rtsp/` and writes the
+runnable box app there (`--with-tests` keeps the tests; `bin/`, `recordings/`, `static/results` and `rtsp_simulator.py` are left out).
+Everything below describes only what differs.
 
 ## Behaviour
 
@@ -37,18 +40,18 @@ committed `rtsp/` versions. Static mode still writes uploaded videos to disk if 
 
 ## Tests
 
-`rtsp_sequential/tests/` is a copy of `rtsp/tests/` plus new tests: `component/test_sequential_cycle.py` (no capture while processing, immediate
+`rtsp_sequential/tests/` holds only the tests that differ from `rtsp/tests/`, laid over them by the assembly; the new ones are: `component/test_sequential_cycle.py` (no capture while processing, immediate
 retry after a rejection, backoff after a failed capture, stop while waiting, command shape), `component/test_processor_results.py`
 (phase times, rejected clips, no files left, event set), `unit/test_work_directory.py` (paths, clearing).
 Existing tests changed only where the requirement changed:
 - `api/test_routes.py`: the fixture patches `_sequential_cycle_thread` instead of `_recorder_thread` and no longer patches the Desktop
   check; the two `save_batch` tests and the three `record_snapshot` tests that asserted the old behaviour became one test each asserting the 403.
 - `api/test_recorder_routes.py`: the nine manual-recording tests became one test asserting both routes answer 403.
-Run on a machine that has the algorithm libraries: `python -m pytest rtsp_sequential/tests` (246 passed on the box).
+Run on a machine that has the algorithm libraries: assemble with `--with-tests` into an empty directory, then `cd` there and run `PYTHONPATH=. python -m pytest tests -m "not golden"`.
 
 ## Running it
 
-On the box: `cd ~/Pravah/UI_sequential && PRAVAH_WORK_DIR=/dev/shm/pravah_work DASK_NUM_WORKERS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python app_stream.py`
+On the box (the directory is the assembled app): `cd ~/Pravah/UI_sequential && PRAVAH_WORK_DIR=/dev/shm/pravah_work DASK_NUM_WORKERS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 python app_stream.py`
 (listens on 127.0.0.1:5002 only; reach it through an SSH tunnel). Charts and CPU/RAM/temperature numbers come from the Mac-side tools in
 `monitor/` (see `docs/MONITOR.md`); the box only answers reads.
 

@@ -1013,7 +1013,7 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
 
 ---
 
-## rtsp_sequential/ (copy of rtsp/ for a box that only runs the algorithm; see docs/SEQUENTIAL_MODE.md)
+## rtsp_sequential/ (files laid over rtsp/ for a box that only runs the algorithm; see docs/SEQUENTIAL_MODE.md)
 
 - `streaming/config.py`: every temporary location (`RESULTS_ROOT`, `STREAM_TMP`, `RECORDINGS_DIR` and so `BUFFER_DIR`, `QUEUE_DIR`, `PREVIEW_PATH`,
   `GCP_REFERENCE_PATH`) hangs off `WORK_DIR`, which is `PRAVAH_WORK_DIR` or `/dev/shm/pravah_work` (RAM) or the system temp directory. Nothing lands in
@@ -1257,4 +1257,17 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   stay on the SSD. "Sent" means acknowledged, not published: a publish that reaches the broker but is never
   stored by the platform must be sent again.
 - **No `ProtectHome`:** unlike the agent, the app runs from `/home/pravah` (code and venv).
+
+## deploy/assemble_box_app.py
+
+- **Why it exists:** `rtsp_sequential/` used to be a full copy of `rtsp/`, so 68 of its 74 runtime files and 34 of
+  its 42 test files were byte-identical duplicates that every change to `rtsp/` had to be copied into by hand.
+  It now holds only the files that differ, and this script lays them over `rtsp/` to build the app that goes to the box.
+- **Files that are replaced, never merged:** an overlay file replaces the `rtsp/` file of the same path whole.
+  So when `rtsp/app_stream.py`, `processor.py`, `config.py`, `session.py` or `results_outbox.py` changes, the same change
+  has to be made in the overlay copy; the sequential tests exist to catch a missed one.
+- **`streaming/clip_fitness.py` is in the overlay** because the box runs the frame-reading change that is not yet
+  committed in `rtsp/`. Once that change is committed in `rtsp/`, delete the overlay copy.
+- **Left out of the assembled app:** `bin/` (vendored mediamtx, 51 MB), `recordings/`, `static/results`, `rtsp_simulator.py`,
+  caches, and the tests unless `--with-tests` is given. It refuses a target directory that is not empty.
 
