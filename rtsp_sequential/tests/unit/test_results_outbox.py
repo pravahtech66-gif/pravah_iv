@@ -135,3 +135,72 @@ def test_results_can_be_listed_newest_first():
     reports = results_outbox.list_unreported_results(3, newest_first=True)
 
     assert [report["batch"] for report in reports] == [4, 3, 2]
+
+
+def make_photo(tmp_path, content=b"png-bytes"):
+    source = tmp_path / "overlay.png"
+    source.write_bytes(content)
+    return source
+
+
+def test_a_result_with_a_photo_stores_it_and_names_it_in_the_report(tmp_path):
+    result_id = results_outbox.queue_result_for_report(OK_RESULT, 1.0, make_photo(tmp_path))
+
+    report = results_outbox.list_unreported_results(1)[0]
+
+    assert report["arrowPhotoName"] == f"{result_id}.png"
+    assert results_outbox.read_result_photo(f"{result_id}.png") == b"png-bytes"
+
+
+def test_a_result_without_a_photo_reports_no_photo_name():
+    results_outbox.queue_result_for_report(OK_RESULT, 1.0)
+
+    assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
+
+
+def test_a_photo_that_cannot_be_stored_does_not_stop_the_result_being_queued(tmp_path):
+    results_outbox.queue_result_for_report(OK_RESULT, 1.0, tmp_path / "missing.png")
+
+    report = results_outbox.list_unreported_results(1)[0]
+
+    assert "arrowPhotoName" not in report
+    assert results_outbox.list_result_photos(10) == []
+
+
+def test_photos_are_listed_newest_first_and_limited(tmp_path):
+    import os
+    names = []
+    for index in range(3):
+        result_id = results_outbox.queue_result_for_report(OK_RESULT, 1.0, make_photo(tmp_path))
+        names.append(f"{result_id}.png")
+        os.utime(streaming_config.RESULT_PHOTOS_DIR / names[-1], (1000 + index, 1000 + index))
+
+    assert results_outbox.list_result_photos(2) == [names[2], names[1]]
+
+
+def test_a_discarded_photo_is_gone_and_discarding_twice_is_false(tmp_path):
+    result_id = results_outbox.queue_result_for_report(OK_RESULT, 1.0, make_photo(tmp_path))
+    photo_name = f"{result_id}.png"
+
+    assert results_outbox.discard_result_photo(photo_name) is True
+    assert results_outbox.discard_result_photo(photo_name) is False
+    assert results_outbox.read_result_photo(photo_name) is None
+
+
+@pytest.mark.parametrize("photo_name", ["../etc/passwd", "a.png", "x" * 32 + ".png", ("a" * 32) + ".jpg"])
+def test_a_name_that_is_not_a_photo_name_never_touches_the_disk(photo_name):
+    assert results_outbox.read_result_photo(photo_name) is None
+    assert results_outbox.discard_result_photo(photo_name) is False
+
+
+def test_only_the_newest_photos_are_kept(tmp_path, monkeypatch):
+    import os
+    monkeypatch.setattr(streaming_config, "RESULT_PHOTOS_MAX_COUNT", 2)
+    names = []
+    for index in range(3):
+        result_id = results_outbox.queue_result_for_report(OK_RESULT, 1.0, make_photo(tmp_path))
+        names.append(f"{result_id}.png")
+        os.utime(streaming_config.RESULT_PHOTOS_DIR / names[-1], (1000 + index, 1000 + index))
+        results_outbox._prune_oldest_photos()
+
+    assert results_outbox.list_result_photos(10) == [names[2], names[1]]

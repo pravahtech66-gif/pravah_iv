@@ -147,3 +147,33 @@ def test_algorithm_failure_is_reported_and_files_are_still_removed(processor_env
     assert not environment.clip.exists()
     assert list(environment.output_dir.iterdir()) == []
     assert batch_finished_event.is_set()
+
+
+def test_the_overlay_picture_of_a_measured_clip_is_kept_for_upload_while_the_output_folder_is_emptied(processor_environment):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+
+    def pipeline_with_overlay(config, video_path, job_state, job_id, out):
+        (pathlib.Path(out) / "batch_00000_camera_overlay_quasi.png").write_bytes(b"overlay-png")
+        (pathlib.Path(out) / "batch_00000_piv_quasi_auto_x.png").write_bytes(b"other-png")
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", pipeline_with_overlay)
+    environment.run()
+
+    report = results_outbox.list_unreported_results(1)[0]
+    assert results_outbox.read_result_photo(report["arrowPhotoName"]) == b"overlay-png"
+    assert results_outbox.list_result_photos(10) == [report["arrowPhotoName"]]
+    assert list(environment.output_dir.iterdir()) == []
+
+
+def test_a_clip_where_the_camera_moved_queues_no_photo(processor_environment):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+    environment.monkeypatch.setattr(
+        environment.processor, "assess_clip_fitness",
+        lambda path, config, reference: FitnessVerdict(score=10.0, status="invalid", reasons=["camera has moved"]))
+    environment.run()
+
+    assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
+    assert results_outbox.list_result_photos(10) == []

@@ -45,7 +45,9 @@ from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_sna
 from streaming.station_state import load_station_state, mark_station_stopped, save_station_state
 from streaming.gcp_apply import GcpApplyError, build_pipeline_config
 from streaming.gcp_candidate import keep_previous_reference_for_candidate, new_gcp_candidate
-from streaming.results_outbox import acknowledge_result, list_unreported_results
+from streaming.results_outbox import (
+    acknowledge_result, discard_result_photo, list_result_photos, list_unreported_results, read_result_photo,
+)
 from streaming.processor import _processor_thread
 
 sys.dont_write_bytecode = True
@@ -430,6 +432,27 @@ def api_results_outbox_list():
     limit = request.args.get("limit", default=20, type=int)
     newest_first = request.args.get("order") == "newest"
     return jsonify({"results": list_unreported_results(max(1, min(limit, 100)), newest_first)})
+
+
+@app.route("/api/results/photos", methods=["GET"])
+def api_result_photos_list():
+    limit = request.args.get("limit", default=10, type=int)
+    return jsonify({"photos": list_result_photos(max(1, min(limit, 100)))})
+
+
+@app.route("/api/results/photos/<photo_name>", methods=["GET"])
+def api_result_photo_read(photo_name):
+    photo_bytes = read_result_photo(photo_name)
+    if photo_bytes is None:
+        return jsonify({"error": "unknown photo"}), 404
+    return photo_bytes, 200, {"Content-Type": "image/png"}
+
+
+@app.route("/api/results/photos/<photo_name>", methods=["DELETE"])
+def api_result_photo_discard(photo_name):
+    if not discard_result_photo(photo_name):
+        return jsonify({"ok": False, "error": "unknown photo"}), 404
+    return jsonify({"ok": True})
 
 
 @app.route("/api/results/outbox/<result_id>", methods=["DELETE"])

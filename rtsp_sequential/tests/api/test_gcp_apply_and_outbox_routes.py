@@ -217,3 +217,20 @@ def test_the_outbox_lists_newest_first_when_asked(client, clean_state):
         os.utime(streaming_config.RESULTS_OUTBOX_DIR / f"{result_id}.json", (1000 + batch, 1000 + batch))
     batches = [report["batch"] for report in client.get("/api/results/outbox?order=newest").get_json()["results"]]
     assert batches == [2, 1, 0]
+
+
+def test_a_queued_photo_can_be_listed_read_and_discarded(client, clean_state, tmp_path):
+    source = tmp_path / "overlay.png"
+    source.write_bytes(b"png-bytes")
+    result_id = results_outbox.queue_result_for_report(
+        {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}, 1.0, source)
+    photo_name = f"{result_id}.png"
+
+    assert client.get("/api/results/photos").get_json() == {"photos": [photo_name]}
+    response = client.get(f"/api/results/photos/{photo_name}")
+    assert response.status_code == 200
+    assert response.content_type == "image/png"
+    assert response.data == b"png-bytes"
+    assert client.delete(f"/api/results/photos/{photo_name}").status_code == 200
+    assert client.delete(f"/api/results/photos/{photo_name}").status_code == 404
+    assert client.get(f"/api/results/photos/{photo_name}").status_code == 404

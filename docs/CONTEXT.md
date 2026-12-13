@@ -1179,6 +1179,12 @@ behave alike; keep the two in step when either changes.
   oldest. Results are timestamped (`measuredAt`) and keyed on `resultId`, so the platform does not depend
   on arrival order. `rtsp/` ignores the parameter and lists oldest first; only `rtsp_sequential/` (the box
   app) supports it.
+- **A result's picture is published as a key, never as the image.** The app stores the clip's
+  velocity-vector PNG (`*_camera_overlay_quasi.png`) next to the result, under the result's id, and the report
+  from the app names it `arrowPhotoName`. The service replaces that with `arrowPhotoKey` (`<boxId>/<name>`) only
+  when `report_photo_keys` is on, which `__main__` sets when `PRAVAH_PHOTO_UPLOAD_BASE_URL` is configured, so a box
+  that cannot upload never advertises a picture. The report is not held back by the picture: it is published as
+  soon as it is queued and the picture follows on its own track (`result_photo_upload_service.py`).
 - **The platform must tolerate duplicates** (it keys on `resultId`). A duplicate is expected whenever
   an acknowledgement is lost or the app could not delete the result.
 - **A refused publish (disconnected) is retried on the next poll** instead of waiting out the 60 s,
@@ -1190,6 +1196,23 @@ behave alike; keep the two in step when either changes.
 - **IoT policy first.** The box must be allowed to subscribe to `gcp/apply` and `results/ack` before
   this agent version runs, or IoT Core refuses those subscriptions. Update the `pravah-box` policy in
   AWS, then deploy.
+
+## agent/pravah_agent/services/result_photo_upload_service.py
+
+- **Its own thread and its own queue, apart from the results.** Pictures are about 100 to 300 KB (an estimate: the
+  1920 by 1080 plot has not been measured on the box) against under 1 KB for a result, so they must not share the
+  report's acknowledgement loop: a slow or down photo store must never delay a measurement reaching the platform.
+- **Delete only after the store accepted it.** The app keeps each picture on the SSD until the agent has `PUT` it
+  and got a 2xx, then the agent asks the app to discard it. A failed upload leaves it for the next poll, so an outage
+  of the store or of the network loses nothing (until the cap below).
+- **2 pictures per 5 s poll, newest first** (about 0.4 a second), the same reasoning as the results' 2 a second: a
+  backlog after an outage must not flood the store, and the newest picture is the one a person is looking at.
+- **One failure stops the poll** (the loop catches it, logs once on the first failure and once on recovery) so a
+  down store is tried once per 5 s, not once per waiting picture.
+- **The address is a setting, not the message's:** `PRAVAH_PHOTO_UPLOAD_BASE_URL`, `https` unless local, like the
+  platform address. The shipped value in `deploy/agent.env.example` is a placeholder for a bucket that does not exist
+  yet. The upload is an unauthenticated `PUT`; real S3 needs a presigned URL or signed requests, which is decided when
+  the bucket exists.
 
 ## agent/pravah_agent/web_clients/local_app_client.py
 
@@ -1271,3 +1294,17 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 - **Left out of the assembled app:** `bin/` (vendored mediamtx, 51 MB), `recordings/`, `static/results`, `rtsp_simulator.py`,
   caches, and the tests unless `--with-tests` is given. It refuses a target directory that is not empty.
 
+## rtsp_sequential/streaming/results_outbox.py (result photos)
+
+- **The picture is copied out of the output folder at once.** The processor empties the output folder after
+  every clip, so `queue_result_for_report` copies the overlay PNG into `PRAVAH_STATE_DIR/result_photos` (written,
+  `fsync`ed, renamed) before that happens. A power cut after the result is queued cannot lose it.
+- **Only the velocity-vector overlay is kept** (`*_camera_overlay_quasi.png`), not the three-panel plot or the debug
+  files. A clip where the camera moved or the algorithm failed has no picture.
+- **A picture that cannot be stored never blocks the result.** The copy failing returns no photo name and the report
+  is queued without one.
+- **At most 500 pictures wait** (`RESULT_PHOTOS_MAX_COUNT`), oldest dropped, which bounds the SSD use to roughly
+  150 MB at the estimated size. Pictures are independent of results: acknowledging a result does not delete its
+  picture, only a successful upload does.
+- **Names are checked** (`<32 hex>.png`) before any file is touched, so the read and discard routes cannot be pointed
+  at another path.

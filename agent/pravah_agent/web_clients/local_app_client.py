@@ -10,6 +10,7 @@ GCP_APPLY_TIMEOUT_SECONDS = 10
 CAPTURE_SNAPSHOT_PATH = "/api/stream/snapshot/capture"
 APPLY_GCPS_PATH = "/api/stream/gcps/apply"
 RESULTS_OUTBOX_PATH = "/api/results/outbox"
+RESULT_PHOTOS_PATH = "/api/results/photos"
 
 
 class SnapshotCaptureError(Exception):
@@ -96,6 +97,32 @@ class LocalAppClient:
         status, _ = self._call_json("DELETE", f"{RESULTS_OUTBOX_PATH}/{result_id}")
         if status not in (200, 404):
             raise LocalAppError(f"the local app answered {status} to the result acknowledgement")
+
+    def list_result_photos(self, limit: int) -> list:
+        status, response_body = self._call_json("GET", f"{RESULT_PHOTOS_PATH}?limit={limit}")
+        photos = response_body.get("photos")
+        if status != 200 or not isinstance(photos, list):
+            raise LocalAppError(f"the local app answered {status} to the photo list")
+        return photos
+
+    def read_result_photo(self, photo_name: str) -> bytes:
+        connection = http.client.HTTPConnection(self._host, self._port, timeout=LOCAL_APP_TIMEOUT_SECONDS)
+        try:
+            connection.request("GET", f"{RESULT_PHOTOS_PATH}/{photo_name}")
+            response = connection.getresponse()
+            photo_bytes = response.read()
+        except (OSError, http.client.HTTPException) as failure:
+            raise LocalAppError(f"the local app did not answer: {failure}") from failure
+        finally:
+            connection.close()
+        if response.status != 200:
+            raise LocalAppError(f"the local app answered {response.status} to the photo read")
+        return photo_bytes
+
+    def discard_result_photo(self, photo_name: str) -> None:
+        status, _ = self._call_json("DELETE", f"{RESULT_PHOTOS_PATH}/{photo_name}")
+        if status not in (200, 404):
+            raise LocalAppError(f"the local app answered {status} to the photo discard")
 
     def _call_json(self, method: str, path: str, request_body=None, timeout_seconds=LOCAL_APP_TIMEOUT_SECONDS):
         connection = http.client.HTTPConnection(self._host, self._port, timeout=timeout_seconds)

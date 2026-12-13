@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import pathlib
 import shutil
 import threading
 import time
@@ -15,6 +16,8 @@ from streaming.video_files import _cleanup_file
 from streaming.results_outbox import queue_result_for_report
 from streaming.gcp_candidate import confirm_gcp_candidate, reject_gcp_candidate
 from piv import run_pipeline
+
+ARROW_PHOTO_PATTERN = "*_camera_overlay_quasi.png"
 
 
 def _assess_fitness_or_none(clip_path, config):
@@ -48,9 +51,9 @@ def _rejection_result(batch_idx, reason, phase_times, fitness_fields) -> dict:
         **fitness_fields,
     }
 
-def _queue_result_for_report_or_log(result, config):
+def _queue_result_for_report_or_log(result, config, arrow_photo_path=None):
     try:
-        queue_result_for_report(result, config.get("h_a"))
+        queue_result_for_report(result, config.get("h_a"), arrow_photo_path)
     except OSError as e:
         _slog(f"Batch {result['batch']}: could not queue the result for the platform ({e})")
 
@@ -176,7 +179,8 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     }
                     with session_lock:
                         session["results"].append(result)
-                    _queue_result_for_report_or_log(result, config)
+                    _queue_result_for_report_or_log(
+                        result, config, next(pathlib.Path(output_dir).glob(ARROW_PHOTO_PATTERN), None))
                     confirm_gcp_candidate(gcp_candidate_id)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")
 

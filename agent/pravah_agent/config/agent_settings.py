@@ -10,4 +10,5 @@ class AgentSettings:
     certificate_path: str
     private_key_path: str
     platform_base_url: str = ""
+    photo_upload_base_url: str = ""
     local_app_base_url: str = DEFAULT_LOCAL_APP_BASE_URL

@@ -262,10 +262,16 @@ Topic: `pravah/boxes/{boxId}/results/report`
   "fitnessScore": 0.93,
   "fitnessStatus": "ok",
   "fitnessReasons": [],
-  "waterSurfaceElevation": 1.234
+  "waterSurfaceElevation": 1.234,
+  "arrowPhotoKey": "pravah-test-box-01/a2f0c3b4d5e64718a9b0c1d2e3f40516.png"
 }
 ```
 
+- `arrowPhotoKey` is present only for a measured clip (`status` `ok`) on a box whose photo store is set up.
+  It is the key of the clip's velocity-vector picture in the photo store: the box uploads the PNG with an HTTP `PUT`
+  to `<photo store address>/<boxId>/<resultId>.png`, separately from the report and at its own pace. **The picture can
+  arrive after the report, or never** (the box keeps at most 500 waiting pictures and drops the oldest), so the platform
+  must treat a missing object as "not there yet" and never as an error.
 - `resultId` is unique per result and never reused. The platform keeps it and ignores a second
   report with the same one.
 - `status` is `ok` for a measurement, or `camera_moved` when the clip was judged unfit and the
