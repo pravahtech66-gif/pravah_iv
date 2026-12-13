@@ -34,13 +34,24 @@ def queue_result_for_report(result: dict, water_surface_elevation: Optional[floa
     try:
         with os.fdopen(file_descriptor, "w") as temporary_file:
             json.dump(report, temporary_file)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
         os.replace(temporary_name, outbox_dir / f"{result_id}.json")
+        _sync_directory(outbox_dir)
     except BaseException:
         if os.path.exists(temporary_name):
             os.unlink(temporary_name)
         raise
     _prune_oldest_results()
     return result_id
+
+
+def _sync_directory(directory) -> None:
+    directory_descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(directory_descriptor)
+    finally:
+        os.close(directory_descriptor)
 
 
 def list_unreported_results(limit: int) -> list:

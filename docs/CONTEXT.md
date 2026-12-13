@@ -1240,7 +1240,11 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 - **Only the latest proven GCP set is kept.** A new set is a candidate; the previous set and reference photo
   stay as the fallback until a clip is measured with the new one, then the fallback is dropped (see
   `gcp_candidate.py`). One state file, rewritten in place.
-- **The results outbox is still in RAM** (`RESULTS_OUTBOX_DIR` under the work directory), so queued results
-  do not survive a power cut. Persisting it belongs to the network-loss queue item.
+- **The results outbox is on the SSD** (`PRAVAH_STATE_DIR/results_outbox`), one small JSON file per result.
+  A result is written, flushed and `fsync`ed (file and directory) before it counts as queued, so a power
+  cut cannot lose one that was queued. The file is deleted as soon as the platform acknowledges it, so on
+  a healthy link the folder is empty within seconds and only results the platform has not yet confirmed
+  stay on the SSD. "Sent" means acknowledged, not published: a publish that reaches the broker but is never
+  stored by the platform must be sent again.
 - **No `ProtectHome`:** unlike the agent, the app runs from `/home/pravah` (code and venv).
 

@@ -32,7 +32,7 @@ def test_calibration_state_lives_under_the_persistent_state_directory_not_the_wo
     code = (
         "import streaming.config as c;"
         "print(c.STATE_DIR);print(c.STATION_STATE_PATH);print(c.GCP_REFERENCE_PATH);"
-        "print(c.GCP_REFERENCE_PREVIOUS_PATH)"
+        "print(c.GCP_REFERENCE_PREVIOUS_PATH);print(c.RESULTS_OUTBOX_DIR)"
     )
     environment = {**os.environ, "PRAVAH_WORK_DIR": str(tmp_path / "work"), "PRAVAH_STATE_DIR": str(tmp_path / "state"),
                    "PYTHONPATH": str(RTSP_SEQUENTIAL_DIR)}

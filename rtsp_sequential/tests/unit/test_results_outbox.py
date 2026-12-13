@@ -115,3 +115,12 @@ def test_an_unreadable_file_is_skipped():
 
 def test_nothing_queued_lists_empty():
     assert results_outbox.list_unreported_results(10) == []
+
+
+def test_a_queued_result_is_flushed_to_disk_before_it_counts_as_queued(monkeypatch):
+    synced_descriptors = []
+    real_fsync = results_outbox.os.fsync
+    monkeypatch.setattr(results_outbox.os, "fsync", lambda descriptor: (synced_descriptors.append(descriptor), real_fsync(descriptor)))
+    results_outbox.queue_result_for_report(OK_RESULT, 1.0)
+    assert len(synced_descriptors) == 2
+
