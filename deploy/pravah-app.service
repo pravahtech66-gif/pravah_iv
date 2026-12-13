@@ -1,0 +1,23 @@
+[Unit]
+Description=Pravah LSPIV algorithm app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pravah
+WorkingDirectory=/home/pravah/Pravah/UI_sequential
+Environment=PRAVAH_WORK_DIR=/dev/shm/pravah_work
+Environment=PRAVAH_STATE_DIR=/var/lib/pravah
+Environment=DASK_NUM_WORKERS=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+StateDirectory=pravah
+ExecStart=/home/pravah/venv-pravah/bin/python app_stream.py
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-300
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

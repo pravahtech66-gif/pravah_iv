@@ -283,8 +283,31 @@ detects camera movement against the GCP reference frame.
     water, so they're excluded from texture sampling.
   - `FLAT_STD = 3.0`: grey-level std below this is sensor noise, nothing trackable.
   - `SATURATED_GREY = 250`: pixels this bright are clipped glare with no pattern.
-- `_read_frame_pairs`: decodes sequentially rather than seeking, because "seeking is slow and
-  inexact on H.264"; stops decoding once the last needed frame is reached.
+- `_read_frame_pairs`: reads the 24 wanted frames one of two ways and returns the same frames
+  either way. The original method decodes every frame up to the last wanted one (`grab()` for the
+  rest) because OpenCV seeking is inexact on some clips; that method is still the default and the
+  fallback (`_grey_frames_in_sequence`).
+  - `_grey_frames_by_seeking` seeks (`CAP_PROP_POS_FRAMES`) straight to a wanted frame only when a
+    keyframe lies between the current position and that frame, otherwise it keeps decoding forward.
+    It decodes roughly a third of the frames or fewer on a camera with a one-second keyframe
+    interval. On the Intel N150 box, with the 2592x1944 test clip and a one-second keyframe
+    interval, the whole fitness check took 27 s for 60 s of video and 39 s for 90 s with sequential
+    reading, against 11 s and 10 s with seeking.
+  - It is used only when `_regular_clip_keyframes` says seeking is exact: `ffprobe` must report
+    exactly as many packets as OpenCV's frame count, and no interval between consecutive frames may
+    exceed `MAX_FRAME_INTERVAL_RATIO` (1.5) times the median. A clip with even one missing frame fails
+    that test because OpenCV seeks by timestamp, and with a timestamp gap it returned different
+    frames from the sequential method in a measurement (14 of 24 frames differed).
+  - It is used only when `_seeking_saves_decoding` expects to decode at most
+    `MAX_SEEK_DECODED_FRACTION` (0.5) of the frames sequential reading would. Long keyframe
+    intervals and intra-refresh streams (no keyframes) fail this and are read in sequence, since
+    seeking one of those took 32 s against 2 s in a measurement.
+  - After every seek-read the capture position must equal the expected frame number, otherwise the
+    seeking attempt is abandoned and the clip is read in sequence. This is a guard against a wrong
+    frame, not the main protection: the regularity test above is.
+  - Measured identical on the Rishikesh clips and on re-encodes with closed GOP, B-frames, open GOP,
+    intra-refresh and all-intra: every compared frame was bit-identical (maximum pixel difference 0),
+    and `assess_clip_fitness` returned equal verdicts.
 - `_score_surface`: a pattern that vanished completely between the two frames of a pair (zero std
   in the second frame) counts as correlation `0.0` rather than undefined — "a pattern that vanished
   completely has not 'stayed put'".
@@ -970,17 +993,46 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
 
 ---
 
-## rtsp/tests/component/ (test_clip_cutter.py, test_clip_integrity.py, test_recorder.py)
+## rtsp/tests/component/ (test_clip_cutter.py, test_clip_fitness_frame_reading.py, test_clip_integrity.py, test_recorder.py)
 
 - `test_clip_cutter.py` builds fake recorder runs with real ffmpeg (`testsrc` lavfi source,
   `-bf 0` to match the camera's no-B-frames profile), then renames pieces into the recorder's
   wall-clock naming scheme — verifies the join produces the exact expected frame count and a
   max-gap equal to one frame interval.
+- `test_clip_fitness_frame_reading.py` encodes `testsrc2` clips with real ffmpeg in five H.264 layouts
+  (closed GOP, B-frames, open GOP, intra-refresh, all-intra) and requires the seek-based reader to
+  return pixel-identical frames to the sequential reader and an equal `FitnessVerdict`. It also pins
+  the two cases where seeking must not be used: a clip with a missing frame, and one whose keyframes
+  are too far apart. Each test checks the seeking call actually succeeded, because the position
+  guard would otherwise hide a broken seek behind the sequential fallback.
 - `test_recorder.py`'s watchdog test stands a **real subprocess** in for ffmpeg (a Python process
   that writes nothing and exits on stdin `"q"`, mirroring ffmpeg's own graceful-quit protocol) to
   verify the stall-restart loop end-to-end without needing a camera. A regression test specifically
   covers `start_recording` no longer deleting the orphan's PID file before checking it (which used
   to let a crashed app's ffmpeg survive and give the camera two connections).
+
+---
+
+## rtsp_sequential/ (copy of rtsp/ for a box that only runs the algorithm; see docs/SEQUENTIAL_MODE.md)
+
+- `streaming/config.py`: every temporary location (`RESULTS_ROOT`, `STREAM_TMP`, `RECORDINGS_DIR` and so `BUFFER_DIR`, `QUEUE_DIR`, `PREVIEW_PATH`,
+  `GCP_REFERENCE_PATH`) hangs off `WORK_DIR`, which is `PRAVAH_WORK_DIR` or `/dev/shm/pravah_work` (RAM) or the system temp directory. Nothing lands in
+  the application folder, so the box's disk is never written. `MPLCONFIGDIR` is pointed there too so the chart library's font cache is not written to the
+  home folder. `clear_session_files` empties results, stream temp, queue and buffer but keeps the reference photo, because the wizard saves the photo
+  before the session starts; `clear_work_directory` removes everything and runs at exit.
+- `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_capture_times` hands each clip's raw capture
+  start and end from the cycle thread to the processor.
+- `streaming/sequential_cycle.py`: replaces `batch_recorder._recorder_thread`. `CAPTURE_MARGIN_S = 5` records five seconds extra and a second stream-copy
+  pass trims to exactly the requested length, because a capture begins at the first keyframe and a clip of exactly the requested length would be rejected by
+  the "too short" integrity rule. The integrity check inside the cycle is the cheap one (`run_decode_check=False`) exactly as before; the full decode check still
+  runs in the processor. `FAILED_CAPTURE_BACKOFF_S = 5` only applies when no video arrived, a rejected clip is replaced immediately. `PROCESSING_WAIT_LIMIT_S = 1800`
+  is a safety limit: the processor's own pipeline timeout (five times the clip length) always fires first. The loop never gives up.
+- `streaming/processor.py`: adds the raw phase timestamps and `rejected_reason` to results, reports clips rejected before the algorithm, empties the per-clip
+  result folder after every clip, signals `batch_finished_event` in `finally` so a failure can never leave the cycle waiting, and clears the session folders on exit.
+  The audit-copy code stays; it never runs because the session's audit folder is always `None`.
+- `app_stream.py`: the start route stops the always-on recorder used by the wizard, clears the session files and starts the cycle thread; the Desktop audit folder and
+  the Desktop-writable check are gone; the four routes that wrote to the Desktop answer 403.
+- Tests: see docs/SEQUENTIAL_MODE.md for the two existing test files whose expectations changed and why.
 
 ---
 
@@ -1172,3 +1224,23 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   state to disk, and `strict` would need each path listed.
 - **Memory is not capped.** Measure it on the box first (`systemctl status pravah-agent`,
   `Memory:`) before setting `MemoryMax`.
+
+## deploy/pravah-app.service
+
+- **The algorithm app starts on boot and after a crash or power cut.** `WantedBy=multi-user.target` plus
+  `Restart=always` brings `rtsp_sequential/app_stream.py` back with the box. On start it calls
+  `_resume_saved_session`, so a session that was running before the cut is running again without anyone
+  opening the browser. A session the operator stopped stays stopped.
+- **State survives on the SSD, everything else stays in RAM.** `PRAVAH_STATE_DIR=/var/lib/pravah`
+  (`StateDirectory=pravah`, owned by `pravah`) holds only `station_state.json` (camera URL with password,
+  GCPs, AOI, water level, lens settings, run flag, unproven candidate) and the two reference photos
+  (`gcp_reference.jpg`, `gcp_reference_previous.jpg`). `PRAVAH_WORK_DIR` stays `/dev/shm/pravah_work`.
+  The state directory is outside the code folder so a redeploy of the code never wipes it, and outside the
+  work directory so the exit clean-up never removes it.
+- **Only the latest proven GCP set is kept.** A new set is a candidate; the previous set and reference photo
+  stay as the fallback until a clip is measured with the new one, then the fallback is dropped (see
+  `gcp_candidate.py`). One state file, rewritten in place.
+- **The results outbox is still in RAM** (`RESULTS_OUTBOX_DIR` under the work directory), so queued results
+  do not survive a power cut. Persisting it belongs to the network-loss queue item.
+- **No `ProtectHome`:** unlike the agent, the app runs from `/home/pravah` (code and venv).
+

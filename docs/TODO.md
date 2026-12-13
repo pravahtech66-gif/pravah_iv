@@ -75,3 +75,11 @@ recommendation after the full run completes.
 - Porting P₀ (auto resolution) and P₁ (water-only grid)
 - P₂ (displacement spots) requires user interaction and may not be
   suitable for the automated streaming pipeline
+
+## Box autostart and saved state
+
+- Run a real session on the box after a reboot with real GCPs on a live camera feed: confirm the algorithm
+  measures with the saved GCPs, the proven-GCP fallback works across a reboot, and the reference photo is
+  read from `PRAVAH_STATE_DIR`.
+- Check the box BIOS power-on-after-AC-loss setting at the box itself.
+- Move the results outbox from RAM to the SSD and bound the backlog sent after a long outage.

@@ -1,0 +1,149 @@
+import copy
+import importlib.util
+import pathlib
+import sys
+import threading
+import time
+import types
+
+import pytest
+
+import streaming.clip_queue as clip_queue
+from streaming.models.fitness_verdict import FitnessVerdict
+from streaming.models.integrity_verdict import IntegrityVerdict
+from streaming.session import _SESSION_DEFAULTS, batch_finished_event, session, session_lock
+
+PROCESSOR_PATH = pathlib.Path(__file__).resolve().parents[2] / "streaming" / "processor.py"
+WAIT_LIMIT_SECONDS = 10
+CONFIG = {"gcps": {"src": [], "dst": []}, "aoi_corners": [[0, 0], [1, 0], [1, 1], [0, 1]], "h_a": 0}
+
+
+@pytest.fixture()
+def processor_environment(tmp_path, monkeypatch):
+    fake_piv = types.ModuleType("piv")
+    fake_piv.run_pipeline = lambda *arguments: {}
+    monkeypatch.setitem(sys.modules, "piv", fake_piv)
+    specification = importlib.util.spec_from_file_location("processor_under_test", PROCESSOR_PATH)
+    processor = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(processor)
+
+    queue_dir = tmp_path / "queue"
+    output_dir = tmp_path / "results" / "stream_test"
+    queue_dir.mkdir(parents=True)
+    output_dir.mkdir(parents=True)
+    monkeypatch.setattr(clip_queue, "QUEUE_DIR", queue_dir)
+    monkeypatch.setattr(processor, "GCP_REFERENCE_PATH", tmp_path / "missing_reference.jpg")
+    cleared = []
+    monkeypatch.setattr(processor, "clear_session_files", lambda: cleared.append(True))
+    monkeypatch.setattr(processor, "check_clip_integrity",
+                        lambda path, duration: IntegrityVerdict(passed=True, metrics={"frames": 1500}))
+    monkeypatch.setattr(processor, "assess_clip_fitness",
+                        lambda path, config, reference: FitnessVerdict(score=10.0, status="ok"))
+
+    pipeline_calls = []
+
+    def fake_pipeline(config, video_path, job_state, job_id, out):
+        pipeline_calls.append(video_path)
+        (pathlib.Path(out) / "result.png").write_bytes(b"png")
+        (pathlib.Path(out) / "debug.json").write_text("{}")
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    monkeypatch.setattr(processor, "run_pipeline", fake_pipeline)
+
+    clip = queue_dir / "batch_00000.mp4"
+    clip.write_bytes(b"clip")
+    with session_lock:
+        session.clear()
+        session.update(copy.deepcopy(_SESSION_DEFAULTS))
+        session.update({"status": "running", "batch_duration_s": 60, "_output_dir": output_dir,
+                        "_pipeline_config": copy.deepcopy(CONFIG), "rtsp_url": "rtsp://camera/test"})
+        session["_capture_times"][0] = (1000.0, 1065.0)
+    batch_finished_event.clear()
+    stop_event = threading.Event()
+    ready_event = threading.Event()
+    thread = threading.Thread(target=processor._processor_thread, args=(stop_event, ready_event), daemon=True)
+
+    def run_until_result():
+        thread.start()
+        deadline = time.time() + WAIT_LIMIT_SECONDS
+        while time.time() < deadline and not batch_finished_event.is_set():
+            time.sleep(0.02)
+        stop_event.set()
+        thread.join(timeout=WAIT_LIMIT_SECONDS)
+        assert not thread.is_alive()
+
+    yield types.SimpleNamespace(processor=processor, clip=clip, output_dir=output_dir, cleared=cleared,
+                                pipeline_calls=pipeline_calls, run=run_until_result, monkeypatch=monkeypatch)
+
+
+def _single_result():
+    with session_lock:
+        assert len(session["results"]) == 1
+        return copy.deepcopy(session["results"][0])
+
+
+def test_processed_clip_reports_raw_phase_times_and_leaves_no_files(processor_environment):
+    environment = processor_environment
+    environment.run()
+    result = _single_result()
+    assert result["mean_speed"] == 0.4
+    assert result["rejected_reason"] is None
+    assert result["capture_started_at"] == 1000.0
+    assert result["capture_finished_at"] == 1065.0
+    assert (result["integrity_started_at"] <= result["integrity_finished_at"]
+            <= result["fitness_finished_at"] <= result["algorithm_finished_at"])
+    assert not environment.clip.exists()
+    assert list(environment.output_dir.iterdir()) == []
+    assert environment.cleared == [True]
+    assert batch_finished_event.is_set()
+    with session_lock:
+        assert session["batch_index_processing"] is None
+        assert session["_capture_times"] == {}
+
+
+def test_clip_rejected_by_the_integrity_check_is_reported_without_running_the_algorithm(processor_environment):
+    environment = processor_environment
+    environment.monkeypatch.setattr(environment.processor, "check_clip_integrity",
+                                    lambda path, duration: IntegrityVerdict(passed=False, reasons=["stalled for 3 s"]))
+    environment.run()
+    result = _single_result()
+    assert "stalled for 3 s" in result["rejected_reason"]
+    assert result["mean_speed"] is None
+    assert result["integrity_finished_at"] is not None
+    assert result["fitness_finished_at"] is None
+    assert result["algorithm_finished_at"] is None
+    assert environment.pipeline_calls == []
+    assert not environment.clip.exists()
+
+
+def test_clip_where_the_camera_moved_is_reported_without_running_the_algorithm(processor_environment):
+    environment = processor_environment
+    environment.monkeypatch.setattr(
+        environment.processor, "assess_clip_fitness",
+        lambda path, config, reference: FitnessVerdict(score=10.0, status="invalid",
+                                                       reasons=["camera has moved by 12.0 px"]))
+    environment.run()
+    result = _single_result()
+    assert "camera has moved" in result["rejected_reason"]
+    assert result["fitness_finished_at"] is not None
+    assert result["algorithm_finished_at"] is None
+    assert environment.pipeline_calls == []
+    assert not environment.clip.exists()
+    assert list(environment.output_dir.iterdir()) == []
+
+
+def test_algorithm_failure_is_reported_and_files_are_still_removed(processor_environment):
+    environment = processor_environment
+
+    def failing_pipeline(config, video_path, job_state, job_id, out):
+        (pathlib.Path(out) / "partial.png").write_bytes(b"png")
+        raise RuntimeError("bad geometry")
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", failing_pipeline)
+    environment.run()
+    result = _single_result()
+    assert "pipeline error: bad geometry" in result["rejected_reason"]
+    assert result["algorithm_finished_at"] is None
+    assert not environment.clip.exists()
+    assert list(environment.output_dir.iterdir()) == []
+    assert batch_finished_event.is_set()
