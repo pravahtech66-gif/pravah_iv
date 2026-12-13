@@ -124,3 +124,14 @@ def test_a_queued_result_is_flushed_to_disk_before_it_counts_as_queued(monkeypat
     results_outbox.queue_result_for_report(OK_RESULT, 1.0)
     assert len(synced_descriptors) == 2
 
+
+
+def test_results_can_be_listed_newest_first():
+    import os
+    for batch in range(5):
+        result_id = results_outbox.queue_result_for_report({**OK_RESULT, "batch": batch}, 1.0)
+        os.utime(streaming_config.RESULTS_OUTBOX_DIR / f"{result_id}.json", (1000 + batch, 1000 + batch))
+
+    reports = results_outbox.list_unreported_results(3, newest_first=True)
+
+    assert [report["batch"] for report in reports] == [4, 3, 2]

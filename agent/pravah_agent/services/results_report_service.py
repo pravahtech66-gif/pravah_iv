@@ -10,7 +10,8 @@ from pravah_agent.web_clients.local_app_client import LocalAppClient, LocalAppEr
 
 RESULTS_POLL_INTERVAL_SECONDS = 5
 RESEND_INTERVAL_SECONDS = 60
-PENDING_RESULTS_PER_POLL = 20
+MAX_RESULTS_PER_SECOND = 2
+PENDING_RESULTS_PER_POLL = MAX_RESULTS_PER_SECOND * RESULTS_POLL_INTERVAL_SECONDS
 
 log = logging.getLogger(__name__)
 

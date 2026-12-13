@@ -67,7 +67,7 @@ def test_each_pending_result_is_published_as_stored(local_app):
 
     assert [json.loads(payload) for _, payload in mqtt_client.published_messages] == [FIRST_REPORT, SECOND_REPORT]
     assert {topic for topic, _ in mqtt_client.published_messages} == {REPORT_TOPIC}
-    assert app.recorded_requests[0][0] == "/api/results/outbox?limit=20"
+    assert app.recorded_requests[0][0] == "/api/results/outbox?limit=10&order=newest"
 
 
 def test_nothing_pending_publishes_nothing(local_app):

@@ -54,9 +54,12 @@ def _sync_directory(directory) -> None:
         os.close(directory_descriptor)
 
 
-def list_unreported_results(limit: int) -> list:
+def list_unreported_results(limit: int, newest_first: bool = False) -> list:
     reports = []
-    for report_path in _oldest_first():
+    report_paths = _oldest_first()
+    if newest_first:
+        report_paths.reverse()
+    for report_path in report_paths:
         if len(reports) >= limit:
             break
         try:

@@ -206,3 +206,14 @@ def test_a_first_ever_config_has_nothing_to_fall_back_to(client, clean_state, en
 
     with session_lock:
         assert session["_gcp_candidate"] is None
+
+
+def test_the_outbox_lists_newest_first_when_asked(client, clean_state):
+    import os
+    from streaming import config as streaming_config
+    for batch in range(3):
+        result_id = results_outbox.queue_result_for_report(
+            {"batch": batch, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}, 1.0)
+        os.utime(streaming_config.RESULTS_OUTBOX_DIR / f"{result_id}.json", (1000 + batch, 1000 + batch))
+    batches = [report["batch"] for report in client.get("/api/results/outbox?order=newest").get_json()["results"]]
+    assert batches == [2, 1, 0]

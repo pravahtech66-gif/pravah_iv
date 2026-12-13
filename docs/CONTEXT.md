@@ -1169,6 +1169,16 @@ behave alike; keep the two in step when either changes.
   acknowledgement. The service polls the outbox every 5 s, publishes what is there, and publishes an
   unacknowledged result again after 60 s. A QoS 1 PUBACK only means IoT Core took the message, not
   that the platform stored it, so the acknowledgement is the only proof of delivery.
+- **Catch-up speed is capped at 2 results per second.** Each poll reads at most
+  `MAX_RESULTS_PER_SECOND * RESULTS_POLL_INTERVAL_SECONDS` = 10 of the oldest results, so a backlog built up
+  during a long outage drains oldest first at 2 per second on average (about 4,000 results in 35 minutes)
+  instead of 4 per second, and a new result waits behind the backlog only as long as the backlog lasts.
+  There is no random start delay: at this rate boxes reconnecting together do not need spreading out.
+- **The newest results go first.** The agent asks the app for `order=newest`, so a fresh measurement is
+  published at the next poll even while an outage backlog is draining, and the backlog drains newest to
+  oldest. Results are timestamped (`measuredAt`) and keyed on `resultId`, so the platform does not depend
+  on arrival order. `rtsp/` ignores the parameter and lists oldest first; only `rtsp_sequential/` (the box
+  app) supports it.
 - **The platform must tolerate duplicates** (it keys on `resultId`). A duplicate is expected whenever
   an acknowledgement is lost or the app could not delete the result.
 - **A refused publish (disconnected) is retried on the next poll** instead of waiting out the 60 s,

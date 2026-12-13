@@ -428,7 +428,8 @@ def _install_gcp_reference(snapshot_id):
 @app.route("/api/results/outbox", methods=["GET"])
 def api_results_outbox_list():
     limit = request.args.get("limit", default=20, type=int)
-    return jsonify({"results": list_unreported_results(max(1, min(limit, 100)))})
+    newest_first = request.args.get("order") == "newest"
+    return jsonify({"results": list_unreported_results(max(1, min(limit, 100)), newest_first)})
 
 
 @app.route("/api/results/outbox/<result_id>", methods=["DELETE"])
