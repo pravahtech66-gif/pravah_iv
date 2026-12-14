@@ -12,6 +12,7 @@ from streaming.config import (
     ensure_dirs,
     clear_session_files,
     clear_work_directory,
+    discard_unfinished_state_writes,
     _check_ffmpeg,
 )
 
@@ -19,8 +20,6 @@ import atexit
 import dataclasses
 import sys
 import json
-import os
-import shutil
 import threading
 import time
 import uuid
@@ -39,8 +38,11 @@ from streaming.session import (
     _session_snapshot,
 )
 from streaming.recorder import get_camera_recorder
+from streaming.durable_write import write_file_durably
+from streaming.log_redaction import redact_camera_address_in_request_log
 from streaming.clip_manifest import mask_url_password, read_video_stream_info
 from streaming.sequential_cycle import _sequential_cycle_thread
+from streaming.single_frame import grab_single_frame
 from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
 from streaming.station_state import load_station_state, mark_station_stopped, save_station_state
 from streaming.gcp_apply import GcpApplyError, build_pipeline_config
@@ -56,6 +58,7 @@ PREVIEW_FRESH_S = 5
 PROBE_WAIT_S = 20
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
+redact_camera_address_in_request_log()
 
 from static_mode import static_bp
 app.register_blueprint(static_bp)
@@ -251,6 +254,12 @@ def api_stream_config():
     with session_lock:
         session["batch_duration_s"] = new_duration
         session["_drop_current_batch"] = True
+        session_is_running = session["status"] == "running"
+        rtsp_url = session["rtsp_url"]
+        pipeline_config = session["_pipeline_config"]
+        gcp_candidate = session["_gcp_candidate"]
+    if session_is_running:
+        save_station_state(rtsp_url, new_duration, pipeline_config, running=True, gcp_candidate=gcp_candidate)
 
     _slog(f"Batch duration changed to {new_duration}s")
     return jsonify({"ok": True})
@@ -268,6 +277,19 @@ def _preview_is_fresh() -> bool:
         return time.time() - PREVIEW_PATH.stat().st_mtime < PREVIEW_FRESH_S
     except OSError:
         return False
+
+
+def _known_camera_address():
+    with session_lock:
+        if session["status"] == "running":
+            return session["rtsp_url"]
+    saved_state = load_station_state()
+    return saved_state["rtsp_url"] if saved_state is not None else None
+
+
+def _grab_frame_from_known_camera() -> bool:
+    rtsp_url = _known_camera_address()
+    return rtsp_url is not None and grab_single_frame(rtsp_url, PREVIEW_PATH)
 
 
 @app.route("/api/stream/probe", methods=["GET"])
@@ -325,8 +347,7 @@ def api_stream_snapshot():
         jpeg = PREVIEW_PATH.read_bytes()
     except OSError as e:
         return jsonify({"ok": False, "error": f"could not read preview: {e}"}), 502
-    GCP_REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    GCP_REFERENCE_PATH.write_bytes(jpeg)
+    write_file_durably(GCP_REFERENCE_PATH, jpeg)
     return Response(jpeg, mimetype="image/jpeg")
 
 
@@ -338,7 +359,7 @@ def api_stream_snapshot_capture():
             or not SNAPSHOT_MIN_WIDTH_PX <= max_width_px <= SNAPSHOT_MAX_WIDTH_PX):
         return jsonify({"ok": False, "error": (
             f"max_width_px must be an integer from {SNAPSHOT_MIN_WIDTH_PX} to {SNAPSHOT_MAX_WIDTH_PX}")}), 400
-    if not _preview_is_fresh():
+    if not _preview_is_fresh() and not _grab_frame_from_known_camera():
         return jsonify({"ok": False, "error": "no recent frame from camera"}), 503
     try:
         snapshot = capture_gcp_snapshot(max_width_px)
@@ -418,11 +439,8 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
 
 def _install_gcp_reference(snapshot_id):
     stored_snapshot = SNAPSHOT_DIR / f"{snapshot_id}.jpg"
-    GCP_REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    temporary_reference = GCP_REFERENCE_PATH.with_suffix(".tmp")
     try:
-        shutil.copyfile(stored_snapshot, temporary_reference)
-        os.replace(temporary_reference, GCP_REFERENCE_PATH)
+        write_file_durably(GCP_REFERENCE_PATH, stored_snapshot.read_bytes())
     except OSError as failure:
         raise GcpApplyError(404, "the box no longer holds that snapshot") from failure
 
@@ -545,6 +563,7 @@ def _resume_saved_session():
 if __name__ == "__main__":
     ensure_dirs()
     atexit.register(clear_work_directory)
+    discard_unfinished_state_writes()
     _resume_saved_session()
     banner = "\n".join([
         "",

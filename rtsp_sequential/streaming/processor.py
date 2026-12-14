@@ -7,7 +7,7 @@ import threading
 import time
 
 from streaming.config import GCP_REFERENCE_PATH, clear_session_files
-from streaming.session import batch_finished_event, session, session_lock, _slog
+from streaming.session import batch_finished_event, session, session_lock, session_was_replaced, _slog
 from streaming.clip_queue import take_oldest_clip
 from streaming.clip_integrity import check_clip_integrity
 from streaming.clip_fitness import assess_clip_fitness
@@ -50,6 +50,12 @@ def _rejection_result(batch_idx, reason, phase_times, fitness_fields) -> dict:
         **phase_times,
         **fitness_fields,
     }
+
+def _record_session_result(result, stop_event: threading.Event) -> None:
+    with session_lock:
+        if session["_stop_event"] in (None, stop_event):
+            session["results"].append(result)
+
 
 def _queue_result_for_report_or_log(result, config, arrow_photo_path=None):
     try:
@@ -100,9 +106,8 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
             if not integrity.passed:
                 reason = "; ".join(integrity.reasons)
                 _slog(f"Batch {batch_idx}: REJECTED before PIV — {reason}")
-                with session_lock:
-                    session["results"].append(
-                        _rejection_result(batch_idx, reason, phase_times, fitness_fields))
+                _record_session_result(
+                    _rejection_result(batch_idx, reason, phase_times, fitness_fields), stop_event)
                 if audit_dir:
                     nc_dir = audit_dir / "not_considered"
                     nc_dir.mkdir(parents=True, exist_ok=True)
@@ -122,8 +127,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
             if fitness and fitness.status == "invalid":
                 result = _rejection_result(batch_idx, "; ".join(fitness.reasons),
                                            phase_times, fitness_fields)
-                with session_lock:
-                    session["results"].append(result)
+                _record_session_result(result, stop_event)
                 _queue_result_for_report_or_log(result, config)
                 _slog(f"Batch {batch_idx}: camera moved — recalibrate GCPs "
                       f"({'; '.join(fitness.reasons)}) — PIV skipped")
@@ -155,10 +159,9 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                 if worker.is_alive():
                     _slog(f"Batch {batch_idx}: pipeline TIMED OUT after {_timeout}s — skipping")
                     job_state["cancel"] = True
-                    with session_lock:
-                        session["results"].append(_rejection_result(
-                            batch_idx, f"pipeline timed out after {_timeout}s",
-                            phase_times, fitness_fields))
+                    _record_session_result(_rejection_result(
+                        batch_idx, f"pipeline timed out after {_timeout}s",
+                        phase_times, fitness_fields), stop_event)
                 elif _result_box[1] is not None:
                     pipeline_failure_text = str(_result_box[1]) or type(_result_box[1]).__name__
                     raise _result_box[1]
@@ -177,8 +180,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                         **phase_times,
                         **fitness_fields,
                     }
-                    with session_lock:
-                        session["results"].append(result)
+                    _record_session_result(result, stop_event)
                     arrow_photo_path = pathlib.Path(output_dir) / f"{batch_path.stem}{ARROW_PHOTO_SUFFIX}"
                     _queue_result_for_report_or_log(
                         result, config, arrow_photo_path if arrow_photo_path.exists() else None)
@@ -193,20 +195,23 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
 
         except Exception as e:
             _slog(f"Batch {batch_idx}: pipeline error — {e}")
-            with session_lock:
-                session["results"].append(_rejection_result(
-                    batch_idx, f"pipeline error: {e}", phase_times, fitness_fields))
+            _record_session_result(_rejection_result(
+                batch_idx, f"pipeline error: {e}", phase_times, fitness_fields), stop_event)
             if pipeline_failure_text is not None and reject_gcp_candidate(
                 gcp_candidate_id, batch_idx, pipeline_failure_text
             ):
                 _slog(f"Batch {batch_idx}: the new GCPs failed; the previous GCPs are back in use")
         finally:
-            _cleanup_file(batch_path)
+            replaced = session_was_replaced(stop_event)
+            if not replaced:
+                _cleanup_file(batch_path)
             if output_dir is not None:
                 _clear_directory(output_dir)
-            with session_lock:
-                session["batch_index_processing"] = None
-            batch_finished_event.set()
+            if not replaced:
+                with session_lock:
+                    session["batch_index_processing"] = None
+                batch_finished_event.set()
 
-    clear_session_files()
+    if not session_was_replaced(stop_event):
+        clear_session_files()
     _slog("Processor thread exiting")

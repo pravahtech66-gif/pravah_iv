@@ -11,6 +11,7 @@ import pytest
 import streaming.clip_queue as clip_queue
 from streaming.models.fitness_verdict import FitnessVerdict
 from streaming.models.integrity_verdict import IntegrityVerdict
+from streaming.station_state import load_station_state, save_station_state
 from streaming.session import _SESSION_DEFAULTS, batch_finished_event, session, session_lock
 
 PROCESSOR_PATH = pathlib.Path(__file__).resolve().parents[2] / "streaming" / "processor.py"
@@ -73,7 +74,8 @@ def processor_environment(tmp_path, monkeypatch):
         assert not thread.is_alive()
 
     yield types.SimpleNamespace(processor=processor, clip=clip, output_dir=output_dir, cleared=cleared,
-                                pipeline_calls=pipeline_calls, run=run_until_result, monkeypatch=monkeypatch)
+                                pipeline_calls=pipeline_calls, run=run_until_result, monkeypatch=monkeypatch,
+                                stop_event=stop_event)
 
 
 def _single_result():
@@ -177,6 +179,52 @@ def test_a_clip_where_the_camera_moved_queues_no_photo(processor_environment):
 
     assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
     assert results_outbox.list_result_photos(10) == []
+
+
+def test_a_processor_left_over_from_a_stopped_session_leaves_the_new_session_alone(processor_environment):
+    environment = processor_environment
+
+    def pipeline_during_which_a_new_session_starts(config, video_path, job_state, job_id, out):
+        environment.stop_event.set()
+        with session_lock:
+            session["_stop_event"] = threading.Event()
+        environment.clip.write_bytes(b"clip of the new session")
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    with session_lock:
+        session["_stop_event"] = environment.stop_event
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", pipeline_during_which_a_new_session_starts)
+    environment.run()
+
+    with session_lock:
+        assert session["results"] == []
+    assert environment.clip.read_bytes() == b"clip of the new session"
+    assert environment.cleared == []
+    assert not batch_finished_event.is_set()
+
+
+@pytest.mark.parametrize("pipeline_fails", [False, True])
+def test_settling_new_gcps_after_stop_leaves_the_station_stopped(processor_environment, pipeline_fails):
+    environment = processor_environment
+    candidate = {"id": "c" * 32, "previous_pipeline_config": copy.deepcopy(CONFIG)}
+    with session_lock:
+        session["_gcp_candidate"] = candidate
+
+    def pipeline_during_which_stop_is_requested(config, video_path, job_state, job_id, out):
+        environment.stop_event.set()
+        with session_lock:
+            session["status"] = "stopping"
+        save_station_state("rtsp://camera/test", 60, config, running=False, gcp_candidate=candidate)
+        if pipeline_fails:
+            raise RuntimeError("bad geometry")
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", pipeline_during_which_stop_is_requested)
+    environment.run()
+
+    saved_state = load_station_state()
+    assert saved_state["running"] is False
+    assert saved_state["gcp_candidate"] is None
 
 
 def test_the_picture_of_another_clip_is_not_attached_to_a_result(processor_environment):

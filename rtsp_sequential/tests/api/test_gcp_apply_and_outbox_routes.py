@@ -234,3 +234,67 @@ def test_a_queued_photo_can_be_listed_read_and_discarded(client, clean_state, tm
     assert client.delete(f"/api/results/photos/{photo_name}").status_code == 200
     assert client.delete(f"/api/results/photos/{photo_name}").status_code == 404
     assert client.get(f"/api/results/photos/{photo_name}").status_code == 404
+
+
+def test_a_changed_clip_length_is_saved_for_the_next_restart(client, clean_state):
+    set_session("running")
+    with session_lock:
+        session["_pipeline_config"] = {"h_a": 1.0}
+
+    client.patch("/api/stream/config", json={"batch_duration_s": 90})
+
+    saved_state = load_station_state()
+    assert saved_state["batch_duration_s"] == 90
+    assert saved_state["pipeline_config"] == {"h_a": 1.0}
+    assert saved_state["running"] is True
+
+
+def snapshot_environment(tmp_path, monkeypatch):
+    import app_stream
+    from streaming import snapshot_capture
+
+    preview_path = tmp_path / "preview.jpg"
+    grabbed_addresses = []
+
+    def fake_grab(rtsp_url, destination):
+        grabbed_addresses.append(rtsp_url)
+        destination.write_bytes(cv2.imencode(".jpg", np.zeros((500, 1000, 3), np.uint8))[1].tobytes())
+        return True
+
+    monkeypatch.setattr(app_stream, "PREVIEW_PATH", preview_path)
+    monkeypatch.setattr(snapshot_capture, "PREVIEW_PATH", preview_path)
+    monkeypatch.setattr(snapshot_capture, "SNAPSHOT_DIR", tmp_path / "snapshots")
+    monkeypatch.setattr(app_stream, "grab_single_frame", fake_grab)
+    return grabbed_addresses
+
+
+def test_a_snapshot_during_a_running_session_grabs_one_frame_from_its_camera(client, clean_state, tmp_path, monkeypatch):
+    grabbed_addresses = snapshot_environment(tmp_path, monkeypatch)
+    set_session("running", rtsp_url="rtsp://running")
+
+    response = client.post("/api/stream/snapshot/capture", json={"max_width_px": 640})
+
+    assert response.status_code == 200
+    assert response.headers["X-Source-Width"] == "1000"
+    assert grabbed_addresses == ["rtsp://running"]
+
+
+def test_a_snapshot_after_a_stop_uses_the_saved_camera_address(client, clean_state, tmp_path, monkeypatch):
+    from streaming.station_state import save_station_state
+
+    grabbed_addresses = snapshot_environment(tmp_path, monkeypatch)
+    save_station_state("rtsp://saved", 60, {"h_a": 1.0}, running=False)
+
+    response = client.post("/api/stream/snapshot/capture", json={"max_width_px": 640})
+
+    assert response.status_code == 200
+    assert grabbed_addresses == ["rtsp://saved"]
+
+
+def test_a_snapshot_with_no_known_camera_is_refused_without_grabbing(client, clean_state, tmp_path, monkeypatch):
+    grabbed_addresses = snapshot_environment(tmp_path, monkeypatch)
+
+    response = client.post("/api/stream/snapshot/capture", json={"max_width_px": 640})
+
+    assert response.status_code == 503
+    assert grabbed_addresses == []
