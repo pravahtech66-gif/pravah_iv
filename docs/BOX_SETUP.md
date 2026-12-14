@@ -99,7 +99,8 @@ busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login
 
 ### On-site camera view
 
-Lets a person at the station aim the camera from a phone. Tried once on the test box with a phone.
+Lets a person at the station aim the camera from a phone. Tried on the test box: the page on a phone, one
+tap for Wi-Fi and three taps to shut down.
 
 Every box has the same page address, `http://pravah.lan/camera/calibrate`; a phone reaches only the box whose
 Wi-Fi it has joined. **The Wi-Fi name and password are what differ:** name the boxes `pravah_1`, `pravah_2`,
@@ -174,6 +175,22 @@ through the platform's camera replace message (the platform side is not built ye
 - [ ] Mount the camera rigidly and aim it at the water.
 - [ ] Connect the camera to the camera socket and the router to the router socket.
 - [ ] Send the ground control points, area of interest and water level from the platform.
+
+## Instructions for the person at the station
+
+| To do this | Do this |
+|---|---|
+| Turn the camera Wi-Fi on | Tap the power button once |
+| See the camera | Join `pravah_<box number>`, open `http://pravah.lan/camera/calibrate` |
+| Finish and turn the Wi-Fi off | Tap **Done** on the page |
+| Shut the box down | Tap the power button three times quickly |
+| Start a box that is shut down | Press the button once |
+| If the button cannot be reached | Switch the mains power off, wait 10 seconds, switch it on |
+
+**Do not hold the power button.** It cuts the power without shutting down.
+
+The Wi-Fi also comes on by itself whenever the box starts, including after a restart from the platform, and
+turns off by itself after 10 minutes without the page being open, or 30 minutes in all.
 
 ## Aiming the camera while standing at the station
 
