@@ -1,3 +1,6 @@
+import pathlib
+from urllib.parse import urlsplit
+
 import pytest
 
 from pravah_agent.config.settings_loader import AgentSettingsError, load_agent_settings
@@ -32,3 +35,10 @@ def test_a_photo_store_address_that_is_not_a_web_address_stops_startup():
 
     with pytest.raises(AgentSettingsError, match="PRAVAH_PHOTO_UPLOAD_BASE_URL must be a web address"):
         load_agent_settings(environment)
+
+
+def test_the_shipped_example_photo_store_address_cannot_belong_to_anyone():
+    example_path = pathlib.Path(__file__).resolve().parents[2] / "deploy" / "agent.env.example"
+    example_settings = dict(line.split("=", 1) for line in example_path.read_text().splitlines() if "=" in line)
+
+    assert urlsplit(example_settings["PRAVAH_PHOTO_UPLOAD_BASE_URL"]).hostname.endswith(".invalid")

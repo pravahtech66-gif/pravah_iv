@@ -138,3 +138,31 @@ def test_no_pending_photos_uploads_nothing():
     ResultPhotoUploadService(app, uploader).upload_pending_photos()
 
     assert uploader.uploaded == []
+
+
+def test_a_photo_that_keeps_failing_does_not_hold_back_the_others_and_is_tried_again_later():
+    app, uploader = FakeLocalApp([FIRST_PHOTO, SECOND_PHOTO]), FakeUploader(failing_names=[FIRST_PHOTO])
+    clock_seconds = [1000.0]
+    service = ResultPhotoUploadService(app, uploader, lambda: clock_seconds[0])
+    with pytest.raises(ResultPhotoUploadError):
+        service.upload_pending_photos()
+
+    assert service.upload_pending_photos() == 1
+    assert app.discarded == [SECOND_PHOTO]
+    assert service.upload_pending_photos() == 0
+
+    uploader.failing_names.clear()
+    clock_seconds[0] += result_photo_upload_service.PHOTO_RETRY_INTERVAL_SECONDS
+    assert service.upload_pending_photos() == 1
+    assert app.discarded == [SECOND_PHOTO, FIRST_PHOTO]
+
+
+def test_a_photo_the_app_cannot_read_does_not_hold_back_the_others():
+    app = FakeLocalApp([FIRST_PHOTO, SECOND_PHOTO], unreadable=[FIRST_PHOTO])
+    service = ResultPhotoUploadService(app, FakeUploader())
+    with pytest.raises(LocalAppError):
+        service.upload_pending_photos()
+
+    service.upload_pending_photos()
+
+    assert app.discarded == [SECOND_PHOTO]

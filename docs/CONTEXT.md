@@ -1208,10 +1208,13 @@ behave alike; keep the two in step when either changes.
 - **2 pictures per 5 s poll, newest first** (about 0.4 a second), the same reasoning as the results' 2 a second: a
   backlog after an outage must not flood the store, and the newest picture is the one a person is looking at.
 - **One failure stops the poll** (the loop catches it, logs once on the first failure and once on recovery) so a
-  down store is tried once per 5 s, not once per waiting picture.
+  down store is tried once per 5 s, not once per waiting picture. Recovery means an upload succeeded, not merely that a poll had nothing to try.
+- **A picture that failed is left alone for `PHOTO_RETRY_INTERVAL_SECONDS` (60)** and the list is asked for that many more names. Without this,
+  one picture the store refuses or the app cannot read stayed at the head of every poll and nothing older was ever uploaded.
 - **The address is a setting, not the message's:** `PRAVAH_PHOTO_UPLOAD_BASE_URL`, `https` unless local, like the
-  platform address. The shipped value in `deploy/agent.env.example` is a placeholder for a bucket that does not exist
-  yet. The upload is an unauthenticated `PUT`; real S3 needs a presigned URL or signed requests, which is decided when
+  platform address. The shipped value in `deploy/agent.env.example` is a placeholder on the reserved `.invalid` domain: the file is
+  installed as it is, and a made-up S3 bucket name could be registered by anyone, who would then receive the pictures.
+  Until a real address is set, uploads fail and the pictures wait on the box. The upload is an unauthenticated `PUT`; real S3 needs a presigned URL or signed requests, which is decided when
   the bucket exists.
 
 ## agent/pravah_agent/web_clients/local_app_client.py

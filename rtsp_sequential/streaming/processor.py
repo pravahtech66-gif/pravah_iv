@@ -17,7 +17,7 @@ from streaming.results_outbox import queue_result_for_report
 from streaming.gcp_candidate import confirm_gcp_candidate, reject_gcp_candidate
 from piv import run_pipeline
 
-ARROW_PHOTO_PATTERN = "*_camera_overlay_quasi.png"
+ARROW_PHOTO_SUFFIX = "_camera_overlay_quasi.png"
 
 
 def _assess_fitness_or_none(clip_path, config):
@@ -179,8 +179,9 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     }
                     with session_lock:
                         session["results"].append(result)
+                    arrow_photo_path = pathlib.Path(output_dir) / f"{batch_path.stem}{ARROW_PHOTO_SUFFIX}"
                     _queue_result_for_report_or_log(
-                        result, config, next(pathlib.Path(output_dir).glob(ARROW_PHOTO_PATTERN), None))
+                        result, config, arrow_photo_path if arrow_photo_path.exists() else None)
                     confirm_gcp_candidate(gcp_candidate_id)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")
 

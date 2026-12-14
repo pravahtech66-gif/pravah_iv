@@ -177,3 +177,17 @@ def test_a_clip_where_the_camera_moved_queues_no_photo(processor_environment):
 
     assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
     assert results_outbox.list_result_photos(10) == []
+
+
+def test_the_picture_of_another_clip_is_not_attached_to_a_result(processor_environment):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+
+    def pipeline_next_to_a_late_picture(config, video_path, job_state, job_id, out):
+        (pathlib.Path(out) / "batch_00009_camera_overlay_quasi.png").write_bytes(b"late-png")
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", pipeline_next_to_a_late_picture)
+    environment.run()
+
+    assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
