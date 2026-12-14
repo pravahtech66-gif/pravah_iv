@@ -88,6 +88,11 @@ def clear_work_directory() -> None:
     shutil.rmtree(WORK_DIR, ignore_errors=True)
 
 
+def discard_unfinished_state_writes() -> None:
+    for unfinished_write in STATE_DIR.rglob("*.tmp"):
+        unfinished_write.unlink(missing_ok=True)
+
+
 def _check_ffmpeg() -> bool:
     try:
         result = subprocess.run(

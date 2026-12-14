@@ -84,3 +84,16 @@ def test_clearing_the_work_directory_removes_everything(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "WORK_DIR", work_dir)
     config.clear_work_directory()
     assert not work_dir.exists()
+
+
+def test_writes_cut_short_by_a_power_cut_are_removed_without_touching_saved_state(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    (state_dir / "result_photos").mkdir(parents=True)
+    (state_dir / "station_state.json").write_text("{}")
+    (state_dir / "cut_short.tmp").write_text("x")
+    (state_dir / "result_photos" / "cut_short.tmp").write_text("x")
+    monkeypatch.setattr(config, "STATE_DIR", state_dir)
+
+    config.discard_unfinished_state_writes()
+
+    assert sorted(path.name for path in state_dir.rglob("*")) == ["result_photos", "station_state.json"]

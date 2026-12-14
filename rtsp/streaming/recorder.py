@@ -8,6 +8,7 @@ from typing import Optional
 import psutil
 
 from streaming.config import _log, BUFFER_DIR, PREVIEW_PATH
+from streaming.clip_manifest import mask_url_password
 from streaming.models.piece import Piece
 from streaming.models.recorder_status import RecorderStatus
 
@@ -106,7 +107,7 @@ class CameraRecorder:
             self._last_error = None
             self._thread = threading.Thread(target=self._supervise_recording, daemon=True)
             self._thread.start()
-        _log.info(f"[recorder] started for {rtsp_url}")
+        _log.info(f"[recorder] started for {mask_url_password(rtsp_url)}")
 
     def stop_recording(self) -> None:
         with self._lock:

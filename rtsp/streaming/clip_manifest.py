@@ -5,7 +5,6 @@ import json
 import pathlib
 import subprocess
 from typing import Optional
-from urllib.parse import urlsplit, urlunsplit
 
 from streaming.config import _log, BASE_DIR
 from streaming.camera_onvif import read_camera_stream_settings
@@ -14,12 +13,12 @@ PROBE_TIMEOUT_S = 60
 
 
 def mask_url_password(url: str) -> str:
-    parts = urlsplit(url)
-    userinfo, sep, hostport = parts.netloc.rpartition("@")
-    if not sep or ":" not in userinfo:
+    scheme, scheme_separator, address = url.partition("://")
+    userinfo, at_sign, host_and_path = address.rpartition("@")
+    username, password_separator, _ = userinfo.partition(":")
+    if not (scheme_separator and at_sign and password_separator) or "/" in username:
         return url
-    username = userinfo.split(":", 1)[0]
-    return urlunsplit(parts._replace(netloc=f"{username}:***@{hostport}"))
+    return f"{scheme}://{username}:***@{host_and_path}"
 
 
 def read_video_stream_info(path: pathlib.Path) -> Optional[dict]:

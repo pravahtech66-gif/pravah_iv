@@ -74,6 +74,12 @@ def _slog(msg: str) -> None:
             del log[: len(log) - _MAX_LOG_ENTRIES]
 
 
+def session_was_replaced(stop_event: threading.Event) -> bool:
+    with session_lock:
+        current_stop_event = session["_stop_event"]
+    return current_stop_event is not None and current_stop_event is not stop_event
+
+
 _MAX_RESULTS_IN_POLL = 50
 
 def _session_snapshot() -> dict:

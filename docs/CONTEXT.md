@@ -359,7 +359,9 @@ without the app: which camera settings, which software version, what the integri
 said, and the water level the LSPIV run assumed.
 
 - `mask_url_password`: `rtsp://user:secret@host/...` → `rtsp://user:***@host/...` — the manifest
-  and API responses never leak the camera password.
+  and API responses never leak the camera password. It splits the address at the last `@` itself instead of using
+  `urlsplit`, which raises on a `[` or `]` in the password and cuts the password short at `#`, `?` or `/`; the
+  masked address is written to the log as capture starts, so it must never raise and never show part of a password.
 - `manifest_path.write_text(..., default=str)`: fitness metrics may hold numpy scalars, which
   `json.dumps` can't serialize directly — `default=str` degrades them instead of crashing the
   write.
@@ -475,6 +477,8 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **Written on every successful start** (local or remote) and marked `running: false` by
   `api_stream_stop`, so an operator's stop is not undone by the next boot, while a crash or power cut
   (which never reaches the stop route) leaves `running: true` and is resumed.
+- **Flushed to disk, then renamed** (`durable_write.write_file_durably`: temporary file, `fsync`, `os.replace`,
+  `fsync` of the folder), so a power cut just after a save cannot leave an empty or missing file.
 - **Atomic write** (temporary file plus `os.replace`): a power cut mid-write must leave the old file,
   not a half-written one that would stop the app resuming.
 - **It contains the camera password** inside `rtsp_url`. That is how the local UI already uses it
@@ -531,6 +535,11 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
   The previous reference picture is copied only when a fresh candidate begins, for the same reason.
 - **The candidate is stored in `station_state.json`**, so a reboot between apply and the first clip
   still knows what to fall back to.
+- **Settling after Stop keeps the station stopped.** A clip that finishes after Stop still confirms or rejects its
+  candidate, and the state is saved with `running: false` when the session is stopping or stopped. The save happens
+  under `session_lock`, so a Stop cannot slip in between reading the status and writing the file.
+- **A disk failure while rejecting is logged, not raised.** `reject_gcp_candidate` is called from the processor's
+  error handler, where an exception would end the processor thread while capture carried on.
 - **No fallback for the very first GCP set**: with no previous config there is nothing to go back to,
   so a failing first set behaves as before (each clip errors in the log).
 
@@ -548,6 +557,32 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **`tests/conftest.py::isolate_station_files`** points the state file and the outbox at a temporary
   directory for every test, so no test writes `running: true` where a developer's next app start would
   resume it.
+
+## rtsp/streaming/durable_write.py
+
+- **Used for everything a power cut must not lose:** the station state file and both reference photos. The folder
+  `fsync` is skipped on Windows, where a folder cannot be opened that way and `rtsp/` still has to run.
+
+## rtsp/streaming/log_redaction.py
+
+- **The camera password must not reach a log.** The web pages pass the camera address as `?rtsp_url=` to the probe,
+  snapshot, live and camera-settings routes, and the web server logs each request line, so a filter on its logger
+  replaces the value with `***`. Lines the app writes itself use `mask_url_password`. The value ends only at `&` or
+  a space: the web server decodes some characters before logging, so a quote mark in the password appears as itself.
+- **Not covered:** ffmpeg's own `ffmpeg.log` in the recorder buffer can name the address in a connection error. It
+  stays in the work directory and is never copied to the system journal.
+
+## rtsp_sequential/streaming/single_frame.py
+
+- **Why:** the box app stops the always-on recorder while a session runs, so no preview picture is being refreshed
+  and the platform's snapshot request used to be refused. When the preview is stale the snapshot route now opens the
+  camera for one picture, only when asked, using the running session's address or the saved one.
+- **It opens a second camera connection while the box may be processing a clip.** The cost is one decoded frame.
+- **`-skip_frame nokey`** keeps a half-decoded picture from being sent for marking points on. **`-analyzeduration
+  500000`** is required with it: without it ffmpeg spent its whole 5 s default analysing the stream (measured
+  5.2 s; with it 0.75 s at a 1 s keyframe interval and 3.3 s at 4 s, on a Mac against a local test stream).
+- **Timeout 4 s**, under the agent's 5 s wait on the local app. The platform waits 3 s by default
+  (`IOT_SNAPSHOT_TIMEOUT_SECONDS`), so a camera with a long keyframe interval can answer too late.
 
 ## rtsp/streaming/snapshot_recorder.py
 
@@ -1015,23 +1050,34 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
 
 ## rtsp_sequential/ (files laid over rtsp/ for a box that only runs the algorithm; see docs/SEQUENTIAL_MODE.md)
 
-- `streaming/config.py`: every temporary location (`RESULTS_ROOT`, `STREAM_TMP`, `RECORDINGS_DIR` and so `BUFFER_DIR`, `QUEUE_DIR`, `PREVIEW_PATH`,
-  `GCP_REFERENCE_PATH`) hangs off `WORK_DIR`, which is `PRAVAH_WORK_DIR` or `/dev/shm/pravah_work` (RAM) or the system temp directory. Nothing lands in
-  the application folder, so the box's disk is never written. `MPLCONFIGDIR` is pointed there too so the chart library's font cache is not written to the
+- `streaming/config.py`: every temporary location (`RESULTS_ROOT`, `STREAM_TMP`, `RECORDINGS_DIR` and so `BUFFER_DIR`, `QUEUE_DIR`, `PREVIEW_PATH`) hangs off `WORK_DIR`, which is `PRAVAH_WORK_DIR` or `/dev/shm/pravah_work` (RAM) or the system temp directory. The saved station state, the GCP
+  reference photos and the results outbox hang off `STATE_DIR` on the disk instead (see `deploy/pravah-app.service`). Nothing
+  lands in the application folder, and no video is written to the box's disk. `MPLCONFIGDIR` is pointed there too so the chart library's font cache is not written to the
   home folder. `clear_session_files` empties results, stream temp, queue and buffer but keeps the reference photo, because the wizard saves the photo
   before the session starts; `clear_work_directory` removes everything and runs at exit.
+  `discard_unfinished_state_writes` runs once at start-up, before any writer, and removes the `*.tmp` files a power cut leaves in
+  `STATE_DIR`.
 - `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_capture_times` hands each clip's raw capture
-  start and end from the cycle thread to the processor.
+  start and end from the cycle thread to the processor. `session_was_replaced` is true when a later start has installed its own stop event.
+  A stop followed by a start while a clip is still being measured leaves the old processor running: without this check it deleted the new
+  session's queued clip (clip numbers restart at 0, so the names collide), signalled the new cycle and cleared the new session's folders.
 - `streaming/sequential_cycle.py`: replaces `batch_recorder._recorder_thread`. `CAPTURE_MARGIN_S = 5` records five seconds extra and a second stream-copy
   pass trims to exactly the requested length, because a capture begins at the first keyframe and a clip of exactly the requested length would be rejected by
   the "too short" integrity rule. The integrity check inside the cycle is the cheap one (`run_decode_check=False`) exactly as before; the full decode check still
   runs in the processor. `FAILED_CAPTURE_BACKOFF_S = 5` only applies when no video arrived, a rejected clip is replaced immediately. `PROCESSING_WAIT_LIMIT_S = 1800`
-  is a safety limit: the processor's own pipeline timeout (five times the clip length) always fires first. The loop never gives up.
+  is a safety limit. The processor's own pipeline timeout (five times the clip length) fires first for clips up to 360 s; above that the cycle can stop
+  waiting while the pipeline is still running. The loop never gives up: any unexpected error in one capture (a hung `ffprobe`, unreadable timestamps,
+  a full work directory) is logged by type and the next capture follows after the backoff, because a dead cycle thread would leave the session
+  "running" forever with the process alive, so systemd would not restart it. The start-up log line masks the camera password, since it goes to the
+  journal on every boot.
 - `streaming/processor.py`: adds the raw phase timestamps and `rejected_reason` to results, reports clips rejected before the algorithm, empties the per-clip
-  result folder after every clip, signals `batch_finished_event` in `finally` so a failure can never leave the cycle waiting, and clears the session folders on exit.
+  result folder after every clip, signals `batch_finished_event` in `finally` so a failure can never leave the cycle waiting, and clears the session folders on exit. A processor whose
+  session was replaced does none of the signalling or clearing and adds nothing to the new session's results; its measurement is still queued for the
+  platform. New GCPs that are proved or rejected by a clip that finishes after Stop are still settled (see `gcp_candidate.py`). The overlay picture is
   The audit-copy code stays; it never runs because the session's audit folder is always `None`.
 - `app_stream.py`: the start route stops the always-on recorder used by the wizard, clears the session files and starts the cycle thread; the Desktop audit folder and
-  the Desktop-writable check are gone; the four routes that wrote to the Desktop answer 403.
+  the Desktop-writable check are gone; the four routes that wrote to the Desktop answer 403. A clip length changed with `PATCH /api/stream/config`
+  is saved, so a restart resumes with it.
 - Tests: see docs/SEQUENTIAL_MODE.md for the two existing test files whose expectations changed and why.
 
 ---
@@ -1170,9 +1216,9 @@ behave alike; keep the two in step when either changes.
   unacknowledged result again after 60 s. A QoS 1 PUBACK only means IoT Core took the message, not
   that the platform stored it, so the acknowledgement is the only proof of delivery.
 - **Catch-up speed is capped at 2 results per second.** Each poll reads at most
-  `MAX_RESULTS_PER_SECOND * RESULTS_POLL_INTERVAL_SECONDS` = 10 of the oldest results, so a backlog built up
-  during a long outage drains oldest first at 2 per second on average (about 4,000 results in 35 minutes)
-  instead of 4 per second, and a new result waits behind the backlog only as long as the backlog lasts.
+  `MAX_RESULTS_PER_SECOND * RESULTS_POLL_INTERVAL_SECONDS` = 10 results, so a backlog built up
+  during a long outage drains at 2 per second on average (about 4,000 results in 35 minutes)
+  instead of 4 per second.
   There is no random start delay: at this rate boxes reconnecting together do not need spreading out.
 - **The newest results go first.** The agent asks the app for `order=newest`, so a fresh measurement is
   published at the next poll even while an outage backlog is draining, and the backlog drains newest to
@@ -1242,9 +1288,9 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   `_resume_saved_session`, so a session that was running before the cut is running again without anyone
   opening the browser. A session the operator stopped stays stopped.
 - **State survives on the SSD, everything else stays in RAM.** `PRAVAH_STATE_DIR=/var/lib/pravah`
-  (`StateDirectory=pravah`, owned by `pravah`) holds only `station_state.json` (camera URL with password,
+  (`StateDirectory=pravah`, owned by `pravah`) holds `station_state.json` (camera URL with password,
   GCPs, AOI, water level, lens settings, run flag, unproven candidate) and the two reference photos
-  (`gcp_reference.jpg`, `gcp_reference_previous.jpg`). `PRAVAH_WORK_DIR` stays `/dev/shm/pravah_work`.
+  (`gcp_reference.jpg`, `gcp_reference_previous.jpg`), plus the results outbox. `PRAVAH_WORK_DIR` stays `/dev/shm/pravah_work`.
   The state directory is outside the code folder so a redeploy of the code never wipes it, and outside the
   work directory so the exit clean-up never removes it.
 - **Only the latest proven GCP set is kept.** A new set is a candidate; the previous set and reference photo

@@ -18,11 +18,10 @@ Everything below describes only what differs.
    original loop gave up after three failures in a row.
 3. **GCP, camera position, water level and AOI are entered once** in the browser wizard (or sent to
    `POST /api/stream/start`). They are used for every clip. The latest proven set is saved to `PRAVAH_STATE_DIR` (the SSD) with the camera address and run state, so a restart or power cut resumes the session; see `docs/CONTEXT.md` under `deploy/pravah-app.service`.
-4. **Nothing is kept on the box except the saved station state.** All temporary files live under `WORK_DIR` (`PRAVAH_WORK_DIR`, default `/dev/shm/pravah_work`, which is
+4. **Nothing is kept on the box except the saved state in `PRAVAH_STATE_DIR` (station state, GCP reference photos, unacknowledged results and waiting result pictures).** All temporary files live under `WORK_DIR` (`PRAVAH_WORK_DIR`, default `/dev/shm/pravah_work`, which is
    RAM, falling back to the system temp directory where `/dev/shm` does not exist):
    - the capture and the queued clip (deleted when the clip has been processed or rejected),
    - the per-clip result folder (images and a debug file, emptied after every clip),
-   - the camera reference photo used for the camera-moved check (`recordings/gcp_reference.jpg`, kept for the session),
    - the font cache (`MPLCONFIGDIR`).
    There is no Desktop audit folder. These routes answer 403 with "nothing is stored on this machine":
    `/api/stream/record_snapshot`, `/api/stream/save_batch`, `/api/stream/record/start`, `/api/stream/record/stop`.
@@ -35,8 +34,8 @@ Everything below describes only what differs.
 
 ## What is not changed
 
-The algorithm (`piv/`), the integrity and fitness checks, the web pages, static mode and the sensor code are byte-for-byte the
-committed `rtsp/` versions. Static mode still writes uploaded videos to disk if someone uses it; it is not part of this mode.
+The algorithm (`piv/`), the integrity check, the web pages, static mode and the sensor code are byte-for-byte the
+committed `rtsp/` versions. The fitness check is replaced by the overlay copy that reads frames by seeking (see `docs/CONTEXT.md`). Static mode still writes uploaded videos to disk if someone uses it; it is not part of this mode.
 
 ## Tests
 

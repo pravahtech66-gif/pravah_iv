@@ -17,8 +17,6 @@ from streaming.config import (
 
 import dataclasses
 import json
-import os
-import shutil
 import threading
 import time
 import uuid
@@ -37,6 +35,8 @@ from streaming.session import (
     _session_snapshot,
 )
 from streaming.recorder import get_camera_recorder
+from streaming.durable_write import write_file_durably
+from streaming.log_redaction import redact_camera_address_in_request_log
 from streaming.clip_manifest import mask_url_password, read_video_stream_info
 from streaming.snapshot_recorder import _run_snapshot_recording
 from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
@@ -53,6 +53,7 @@ PREVIEW_FRESH_S = 5
 PROBE_WAIT_S = 20
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
+redact_camera_address_in_request_log()
 
 from static_mode import static_bp
 app.register_blueprint(static_bp)
@@ -379,8 +380,7 @@ def api_stream_snapshot():
         jpeg = PREVIEW_PATH.read_bytes()
     except OSError as e:
         return jsonify({"ok": False, "error": f"could not read preview: {e}"}), 502
-    GCP_REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    GCP_REFERENCE_PATH.write_bytes(jpeg)
+    write_file_durably(GCP_REFERENCE_PATH, jpeg)
     return Response(jpeg, mimetype="image/jpeg")
 
 
@@ -472,11 +472,8 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
 
 def _install_gcp_reference(snapshot_id):
     stored_snapshot = SNAPSHOT_DIR / f"{snapshot_id}.jpg"
-    GCP_REFERENCE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    temporary_reference = GCP_REFERENCE_PATH.with_suffix(".tmp")
     try:
-        shutil.copyfile(stored_snapshot, temporary_reference)
-        os.replace(temporary_reference, GCP_REFERENCE_PATH)
+        write_file_durably(GCP_REFERENCE_PATH, stored_snapshot.read_bytes())
     except OSError as failure:
         raise GcpApplyError(404, "the box no longer holds that snapshot") from failure
 

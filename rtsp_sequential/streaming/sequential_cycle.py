@@ -5,9 +5,10 @@ import time
 from typing import Optional
 
 from streaming.clip_integrity import check_clip_integrity
+from streaming.clip_manifest import mask_url_password
 from streaming.clip_queue import enqueue_clip
 from streaming.config import STREAM_TMP
-from streaming.session import batch_finished_event, session, session_lock, _slog
+from streaming.session import batch_finished_event, session, session_lock, session_was_replaced, _slog
 from streaming.video_files import _cleanup_file
 
 CAPTURE_MARGIN_S = 5
@@ -90,47 +91,59 @@ def _rejection_reason(captured: bool, verdict) -> Optional[str]:
     return None
 
 
+def _record_and_hand_over_clip(rtsp_url: str, stop_event: threading.Event) -> bool:
+    with session_lock:
+        if session["status"] not in ("running", "stopping"):
+            return False
+        duration_s = session["batch_duration_s"]
+        batch_idx = session["batch_index_recording"]
+
+    clip = STREAM_TMP / f"batch_{batch_idx}.mp4"
+    capture_started_at = time.time()
+    with session_lock:
+        session["recording_started_at"] = capture_started_at
+    _slog(f"Batch {batch_idx}: recording {duration_s}s")
+    captured = _capture_clip(rtsp_url, duration_s, clip, stop_event)
+    capture_finished_at = time.time()
+    if stop_event.is_set():
+        _cleanup_file(clip)
+        return False
+
+    verdict = check_clip_integrity(clip, duration_s, run_decode_check=False) if captured else None
+    reason = _rejection_reason(captured, verdict)
+    if reason is not None:
+        _slog(f"Batch {batch_idx}: REJECTED — {reason}")
+        _cleanup_file(clip)
+        if not captured:
+            stop_event.wait(FAILED_CAPTURE_BACKOFF_S)
+        return True
+
+    _slog(f"Batch {batch_idx}: done — {verdict.metrics['frames']} frames")
+    with session_lock:
+        session["_capture_times"][batch_idx] = (capture_started_at, capture_finished_at)
+        batch_ready_event = session["_batch_ready_event"]
+    batch_finished_event.clear()
+    enqueue_clip(clip, batch_idx)
+    with session_lock:
+        session["batch_index_recording"] += 1
+    if batch_ready_event is not None:
+        batch_ready_event.set()
+    _wait_for_processing(stop_event)
+    return True
+
+
 def _sequential_cycle_thread(rtsp_url: str, stop_event: threading.Event) -> None:
-    _slog(f"Sequential cycle starting: {rtsp_url}")
+    _slog(f"Sequential cycle starting: {mask_url_password(rtsp_url)}")
     while not stop_event.is_set():
-        with session_lock:
-            if session["status"] not in ("running", "stopping"):
+        try:
+            if not _record_and_hand_over_clip(rtsp_url, stop_event):
                 break
-            duration_s = session["batch_duration_s"]
-            batch_idx = session["batch_index_recording"]
+        except Exception as failure:
+            _slog(f"Capture cycle failed ({type(failure).__name__}) — trying again")
+            stop_event.wait(FAILED_CAPTURE_BACKOFF_S)
 
-        clip = STREAM_TMP / f"batch_{batch_idx}.mp4"
-        capture_started_at = time.time()
-        with session_lock:
-            session["recording_started_at"] = capture_started_at
-        _slog(f"Batch {batch_idx}: recording {duration_s}s")
-        captured = _capture_clip(rtsp_url, duration_s, clip, stop_event)
-        capture_finished_at = time.time()
-        if stop_event.is_set():
-            _cleanup_file(clip)
-            break
-
-        verdict = check_clip_integrity(clip, duration_s, run_decode_check=False) if captured else None
-        reason = _rejection_reason(captured, verdict)
-        if reason is not None:
-            _slog(f"Batch {batch_idx}: REJECTED — {reason}")
-            _cleanup_file(clip)
-            if not captured:
-                stop_event.wait(FAILED_CAPTURE_BACKOFF_S)
-            continue
-
-        _slog(f"Batch {batch_idx}: done — {verdict.metrics['frames']} frames")
-        with session_lock:
-            session["_capture_times"][batch_idx] = (capture_started_at, capture_finished_at)
-            batch_ready_event = session["_batch_ready_event"]
-        batch_finished_event.clear()
-        enqueue_clip(clip, batch_idx)
-        with session_lock:
-            session["batch_index_recording"] += 1
-        if batch_ready_event is not None:
-            batch_ready_event.set()
-        _wait_for_processing(stop_event)
-
+    if session_was_replaced(stop_event):
+        return
     with session_lock:
         if session["status"] not in ("error",):
             session["status"] = "stopped"

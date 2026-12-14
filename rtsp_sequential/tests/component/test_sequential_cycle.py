@@ -197,3 +197,43 @@ def test_capture_command_records_a_little_longer_than_requested_and_copies_the_s
     trim = sequential_cycle.build_trim_command(tmp_path / "raw.mkv", 60, tmp_path / "clip.mp4")
     assert trim[trim.index("-t") + 1] == "60"
     assert trim[trim.index("-c") + 1] == "copy"
+
+
+def test_an_unexpected_error_does_not_end_the_cycle(cycle_environment, monkeypatch):
+    timeline, stop_event, _ = cycle_environment
+    failures = [ZeroDivisionError()]
+
+    def integrity_check_failing_once(path, duration, run_decode_check=False):
+        if failures:
+            raise failures.pop()
+        return IntegrityVerdict(passed=True, metrics={"frames": 1500})
+
+    monkeypatch.setattr(sequential_cycle, "check_clip_integrity", integrity_check_failing_once)
+    cycle = _start_cycle(stop_event)
+    assert _wait_until(lambda: session["batch_index_recording"] == 1)
+    assert cycle.is_alive()
+    stop_event.set()
+    cycle.join(timeout=WAIT_LIMIT_SECONDS)
+
+
+def test_the_camera_password_is_not_written_to_the_log(cycle_environment):
+    _, stop_event, _ = cycle_environment
+    stop_event.set()
+
+    sequential_cycle._sequential_cycle_thread("rtsp://operator:secretword@camera/test", stop_event)
+
+    with session_lock:
+        assert not any("secretword" in line for line in session["log"])
+        assert any("operator:***@camera" in line for line in session["log"])
+
+
+def test_a_cycle_left_over_from_an_earlier_session_does_not_stop_the_new_one(cycle_environment):
+    _, stop_event, _ = cycle_environment
+    stop_event.set()
+    with session_lock:
+        session["_stop_event"] = threading.Event()
+
+    sequential_cycle._sequential_cycle_thread("rtsp://camera/test", stop_event)
+
+    with session_lock:
+        assert session["status"] == "running"
