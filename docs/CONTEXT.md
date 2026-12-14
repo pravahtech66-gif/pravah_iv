@@ -584,6 +584,33 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **Timeout 4 s**, under the agent's 5 s wait on the local app. The platform waits 3 s by default
   (`IOT_SNAPSHOT_TIMEOUT_SECONDS`), so a camera with a long keyframe interval can answer too late.
 
+## rtsp_sequential/streaming/camera_address.py
+
+- **Where the camera address comes from:** the saved station state, and until something is saved the
+  `PRAVAH_CAMERA_ADDRESS` setting (`/etc/pravah/app.env`, see `deploy/app.env.example`). It is a setting and not a
+  constant because it holds the camera password. The platform replaces it with the camera replace message; the
+  box has no screen for it.
+- **A new address is used only if it gives a picture**, so a mistyped one cannot take a working station down.
+- **Every replace message counts as a new camera,** even with the same address: a swapped camera is often set up
+  with the old one's address and password, and the marker goes away with the first successful measurement anyway.
+- **A replaced camera keeps the old GCPs and tries them.** The marker file `replaced_camera_unproven` is written
+  before the state (a power cut between the two leaves only a harmless marker) and removed by the first successful
+  measurement of a clip from the current address. While it exists, a measurement that fails or times out is
+  reported as `camera_moved`, which asks the platform for new GCPs. A view that moved is caught by the camera check
+  as before. The cycle notes the address each clip was recorded from, because a replacement can land between the
+  recording and the measurement, and a success on the old camera's clip says nothing about the new one.
+- **GCPs applied but not yet proven when the camera is replaced:** a failure on the new camera first rejects them
+  (`gcp_rejected`, previous GCPs back); the following clip then tries the previous ones.
+- **`station_change_lock`** makes replace, GCP apply, stop and clip length change take turns. Each reads the saved
+  state or the session and writes the state back, so without it one can write an old address or `running` over the
+  other's change. It is always taken before `session_lock`.
+- **The replacement log line has no address:** `mask_url_password` cannot mask a password that a camera takes in the
+  path or query.
+- **A state saved with `pipeline_config: {}`** is an address with no GCPs yet: nothing resumes from it, and the
+  first GCPs applied from the platform start the session.
+- **Known limit:** a new camera with a similar view, the same resolution and a different lens passes both checks
+  and gives a wrong discharge. The contract asks the platform to have the user confirm the GCPs after a change.
+
 ## rtsp/streaming/snapshot_recorder.py
 
 Record-button thread: cuts `SNAPSHOT_CLIP_COUNT` clip(s) from the always-on recorder's buffer after
@@ -1057,7 +1084,7 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
   before the session starts; `clear_work_directory` removes everything and runs at exit.
   `discard_unfinished_state_writes` runs once at start-up, before any writer, and removes the `*.tmp` files a power cut leaves in
   `STATE_DIR`.
-- `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_capture_times` hands each clip's raw capture
+- `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_clip_camera_addresses` hands the address each clip was recorded from, and `_capture_times` hands each clip's raw capture
   start and end from the cycle thread to the processor. `session_was_replaced` is true when a later start has installed its own stop event.
   A stop followed by a start while a clip is still being measured leaves the old processor running: without this check it deleted the new
   session's queued clip (clip numbers restart at 0, so the names collide), signalled the new cycle and cleared the new session's folders.
@@ -1070,6 +1097,10 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
   a full work directory) is logged by type and the next capture follows after the backoff, because a dead cycle thread would leave the session
   "running" forever with the process alive, so systemd would not restart it. The start-up log line masks the camera password, since it goes to the
   journal on every boot.
+- `streaming/sequential_cycle.py` reads the camera address from the session for every clip, so a replacement
+  needs no restart, and drops a clip whose address changed while it was recorded.
+- `streaming/processor.py` does not measure a clip whose resolution differs from the GCP reference photo: the
+  GCP pixel positions cannot apply to it, and the camera check could only say it was unable to compare.
 - `streaming/processor.py`: adds the raw phase timestamps and `rejected_reason` to results, reports clips rejected before the algorithm, empties the per-clip
   result folder after every clip, signals `batch_finished_event` in `finally` so a failure can never leave the cycle waiting, and clears the session folders on exit. A processor whose
   session was replaced does none of the signalling or clearing and adds nothing to the new session's results; its measurement is still queued for the

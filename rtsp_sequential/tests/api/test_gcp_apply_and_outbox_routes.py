@@ -298,3 +298,13 @@ def test_a_snapshot_with_no_known_camera_is_refused_without_grabbing(client, cle
 
     assert response.status_code == 503
     assert grabbed_addresses == []
+
+
+def test_first_gcps_from_the_platform_start_the_camera_from_the_address_setting(
+        client, clean_state, environment, monkeypatch):
+    monkeypatch.setattr(streaming_config, "DEFAULT_CAMERA_ADDRESS", "rtsp://installed")
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert response.status_code == 200
+    assert [launch[:2] for launch in environment["launches"]] == [("rtsp://installed", 60)]

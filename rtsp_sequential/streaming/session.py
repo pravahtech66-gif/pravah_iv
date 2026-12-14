@@ -36,6 +36,7 @@ _SESSION_DEFAULTS: dict = {
     "_gcp_candidate": None,
     "_save_next_batch": False,
     "_capture_times": {},
+    "_clip_camera_addresses": {},
 }
 
 session: dict = copy.deepcopy(_SESSION_DEFAULTS)

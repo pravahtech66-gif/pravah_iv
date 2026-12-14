@@ -6,9 +6,12 @@ import threading
 import time
 import types
 
+import cv2
+import numpy as np
 import pytest
 
 import streaming.clip_queue as clip_queue
+from streaming import config as streaming_config
 from streaming.models.fitness_verdict import FitnessVerdict
 from streaming.models.integrity_verdict import IntegrityVerdict
 from streaming.station_state import load_station_state, save_station_state
@@ -239,3 +242,109 @@ def test_the_picture_of_another_clip_is_not_attached_to_a_result(processor_envir
     environment.run()
 
     assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
+
+
+def _replaced_camera_marker(environment, tmp_path):
+    marker_path = tmp_path / "replaced_camera_unproven"
+    marker_path.write_bytes(b"")
+    environment.monkeypatch.setattr(streaming_config, "REPLACED_CAMERA_MARKER_PATH", marker_path)
+    return marker_path
+
+
+def test_a_clip_of_another_resolution_than_the_gcp_picture_is_not_measured(processor_environment, tmp_path):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+    reference_path = tmp_path / "reference.jpg"
+    cv2.imwrite(str(reference_path), np.zeros((100, 200), np.uint8))
+    environment.monkeypatch.setattr(environment.processor, "GCP_REFERENCE_PATH", reference_path)
+    environment.monkeypatch.setattr(environment.processor, "read_video_stream_info",
+                                    lambda path: {"width": 400, "height": 200})
+
+    environment.run()
+
+    assert environment.pipeline_calls == []
+    report = results_outbox.list_unreported_results(1)[0]
+    assert report["status"] == "camera_moved"
+    assert "resolution differs" in report["fitnessReasons"][0]
+
+
+def test_a_measurement_that_works_on_a_replaced_camera_settles_it(processor_environment, tmp_path):
+    environment = processor_environment
+    marker_path = _replaced_camera_marker(environment, tmp_path)
+
+    environment.run()
+
+    assert not marker_path.exists()
+
+
+def test_a_measurement_that_fails_on_a_replaced_camera_asks_for_new_gcps(processor_environment, tmp_path):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+    marker_path = _replaced_camera_marker(environment, tmp_path)
+
+    def failing_pipeline(config, video_path, job_state, job_id, out):
+        raise RuntimeError("bad geometry")
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", failing_pipeline)
+    environment.run()
+
+    report = results_outbox.list_unreported_results(1)[0]
+    assert report["status"] == "camera_moved"
+    assert "did not work with the replaced camera: bad geometry" in report["fitnessReasons"][0]
+    assert marker_path.exists()
+
+
+def test_a_replacement_while_a_clip_is_measured_stays_unsettled(processor_environment, tmp_path):
+    environment = processor_environment
+    marker_path = tmp_path / "replaced_camera_unproven"
+    environment.monkeypatch.setattr(streaming_config, "REPLACED_CAMERA_MARKER_PATH", marker_path)
+
+    def pipeline_during_which_the_camera_is_replaced(config, video_path, job_state, job_id, out):
+        marker_path.write_bytes(b"")
+        with session_lock:
+            session["rtsp_url"] = "rtsp://replacement"
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline",
+                                    pipeline_during_which_the_camera_is_replaced)
+    environment.run()
+
+    assert marker_path.exists()
+
+
+def test_a_clip_from_the_old_camera_does_not_settle_the_replaced_one(processor_environment, tmp_path):
+    environment = processor_environment
+    marker_path = _replaced_camera_marker(environment, tmp_path)
+    with session_lock:
+        session["_clip_camera_addresses"][0] = "rtsp://camera/old"
+
+    environment.run()
+
+    assert marker_path.exists()
+
+
+def test_a_measurement_that_times_out_on_a_replaced_camera_asks_for_new_gcps(processor_environment, tmp_path):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+    _replaced_camera_marker(environment, tmp_path)
+
+    class WorkerThatNeverFinishes:
+        def __init__(self, target, daemon):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self, timeout):
+            pass
+
+        def is_alive(self):
+            return True
+
+    environment.monkeypatch.setattr(environment.processor, "threading",
+                                    types.SimpleNamespace(Thread=WorkerThatNeverFinishes, Event=threading.Event))
+    environment.run()
+
+    report = results_outbox.list_unreported_results(1)[0]
+    assert report["status"] == "camera_moved"
+    assert "pipeline timed out" in report["fitnessReasons"][0]

@@ -4,6 +4,7 @@ import sys
 
 from pravah_agent.config.settings_loader import AgentSettingsError, load_agent_settings
 from pravah_agent.iot.aws_iot_mqtt_client import AwsIotMqttClient
+from pravah_agent.services.camera_replace_service import CameraReplaceService
 from pravah_agent.services.gcp_apply_service import GcpApplyService
 from pravah_agent.services.ping_reply_service import PingReplyService
 from pravah_agent.services.result_photo_upload_service import ResultPhotoUploadService
@@ -27,6 +28,7 @@ def main() -> None:
     PingReplyService(mqtt_client, settings.box_id)
     local_app_client = LocalAppClient(settings.local_app_base_url)
     GcpApplyService(mqtt_client, settings.box_id, local_app_client)
+    CameraReplaceService(mqtt_client, settings.box_id, local_app_client)
     ResultsReportService(
         mqtt_client, settings.box_id, local_app_client, report_photo_keys=bool(settings.photo_upload_base_url)
     ).start()
