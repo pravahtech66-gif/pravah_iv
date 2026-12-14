@@ -56,9 +56,12 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
 {
   "requestId": "6f1c2b1e-3a4d-4f7e-9b2a-1c0d5e6f7a8b",
   "status": 200,
-  "boxTime": "2026-12-04T10:15:30.410Z"
+  "boxTime": "2026-12-04T10:15:30.410Z",
+  "bootId": "0d9f1c4e-7a2b-4c1d-9e3f-5b6a7c8d9e0f"
 }
 ```
+
+- `bootId` changes every time the box starts, and only then. A box that cannot read it leaves it out.
 
 - `requestId` is copied from the request unchanged, as a string. The platform sends a UUID and
   matches replies on it.
@@ -287,6 +290,39 @@ differs, or the measurement fails or times out), it reports `camera_moved` resul
 `null`. If GCPs applied just before the change had not yet measured a clip, a failure reports `gcp_rejected`
 first, as described under Results. A similar view with a different lens can pass these checks, so after a camera change the platform should ask the user to
 confirm the GCPs on a new snapshot.
+
+## Restart
+
+Reboots the box. The app and agent start again on their own, and a measurement session that was running
+resumes. The clip being recorded and clips waiting to be measured are lost; ground control points and
+results not yet acknowledged are kept.
+
+### Request: platform → box
+
+Topic: `pravah/boxes/{boxId}/restart/request`
+
+```json
+{ "requestId": "4c2a9e10-7b1d-4c55-8f0e-1a2b3c4d5e6f", "sentAt": "2026-12-14T10:15:30.120Z" }
+```
+
+Unlike other requests, `sentAt` is required, with a time zone: the box ignores a restart without it, or
+one more than 15 seconds before or after the box's own time, without replying.
+
+### Reply: box → platform
+
+Topic: `pravah/boxes/{boxId}/restart/reply`
+
+```json
+{ "requestId": "4c2a9e10-7b1d-4c55-8f0e-1a2b3c4d5e6f", "status": 200, "reason": "restarting" }
+```
+
+| `status` | Meaning |
+|---|---|
+| 200 | The box is about to reboot. |
+| 503 | The box is not permitted to reboot itself and stays up (`reboot_not_permitted`). |
+
+A 200 is sent before the reboot, so it does not prove the box came back. The platform confirms that by
+pinging until a reply's `bootId` differs from the one it had before.
 
 ## Results
 

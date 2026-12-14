@@ -23,9 +23,11 @@ class PingReplyService:
         mqtt_client: IotMqttClient,
         box_id: str,
         current_time: Callable[[], datetime] = _current_utc_time,
+        boot_id: Optional[str] = None,
     ):
         self._mqtt_client = mqtt_client
         self._current_time = current_time
+        self._boot_id = boot_id
         topic_prefix = f"pravah/boxes/{box_id}/ping/"
         self._reply_topic = topic_prefix + "reply"
         mqtt_client.subscribe_to_topic(topic_prefix + "request", self._reply_to_ping)
@@ -38,14 +40,16 @@ class PingReplyService:
             request_id=request.request_id,
             status=PING_REPLY_STATUS,
             box_time=_format_box_time(self._current_time()),
+            boot_id=self._boot_id,
         )
-        reply_payload = json.dumps(
-            {
-                "requestId": reply.request_id,
-                "status": reply.status,
-                "boxTime": reply.box_time,
-            }
-        ).encode("utf-8")
+        reply_body = {
+            "requestId": reply.request_id,
+            "status": reply.status,
+            "boxTime": reply.box_time,
+        }
+        if reply.boot_id is not None:
+            reply_body["bootId"] = reply.boot_id
+        reply_payload = json.dumps(reply_body).encode("utf-8")
         self._mqtt_client.publish_message(self._reply_topic, reply_payload).add_done_callback(
             lambda publish_result: _log_reply_outcome(reply.request_id, publish_result)
         )

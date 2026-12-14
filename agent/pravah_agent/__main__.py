@@ -7,9 +7,11 @@ from pravah_agent.iot.aws_iot_mqtt_client import AwsIotMqttClient
 from pravah_agent.services.camera_replace_service import CameraReplaceService
 from pravah_agent.services.gcp_apply_service import GcpApplyService
 from pravah_agent.services.ping_reply_service import PingReplyService
+from pravah_agent.services.restart_service import RestartService
 from pravah_agent.services.result_photo_upload_service import ResultPhotoUploadService
 from pravah_agent.services.results_report_service import ResultsReportService
 from pravah_agent.services.snapshot_upload_service import SnapshotUploadService
+from pravah_agent.system.box_power_controller import BoxPowerController, read_box_boot_id
 from pravah_agent.web_clients.local_app_client import LocalAppClient
 from pravah_agent.web_clients.platform_snapshot_uploader import PlatformSnapshotUploader
 from pravah_agent.web_clients.result_photo_uploader import ResultPhotoUploader
@@ -25,7 +27,8 @@ def main() -> None:
         log.error("%s", failure)
         sys.exit(1)
     mqtt_client = AwsIotMqttClient(settings)
-    PingReplyService(mqtt_client, settings.box_id)
+    PingReplyService(mqtt_client, settings.box_id, boot_id=read_box_boot_id())
+    RestartService(mqtt_client, settings.box_id, BoxPowerController())
     local_app_client = LocalAppClient(settings.local_app_base_url)
     GcpApplyService(mqtt_client, settings.box_id, local_app_client)
     CameraReplaceService(mqtt_client, settings.box_id, local_app_client)

@@ -1205,6 +1205,27 @@ behave alike; keep the two in step when either changes.
   leave the box.
 - **Injected clock.** `current_time` defaults to the system clock; tests pass a fixed time.
 
+## agent/pravah_agent/services/restart_service.py
+
+- **A restart needs a readable `sentAt`**, unlike other requests, which are processed without one. Acting
+  twice on a GCP request changes nothing; acting on an old restart takes a working station down.
+- **A `sentAt` in the future is refused too.** A retained message with a far-off date would otherwise reboot
+  the box on every connect.
+- **The permission is asked first** (`CanReboot`), so a box without the polkit rule answers 503 instead of
+  promising a restart it cannot do.
+- **The reply is sent, and waited for up to 5 s, before the reboot.** If it cannot be sent the box still
+  reboots: the request arrived, and a box with a failing link is one a user wants restarted.
+- **No wait for the clip in progress.** Restart is used when the box is misbehaving, and the clip cycle may
+  be what is stuck.
+
+## agent/pravah_agent/system/box_power_controller.py
+
+- **`systemctl reboot` through logind, not `sudo`:** the unit sets `NoNewPrivileges`, so `sudo` cannot work.
+- **`CanReboot` must answer `yes`.** `challenge` means a password would be asked for.
+- **The boot id is `/proc/sys/kernel/random/boot_id`,** not the boot time: `btime` moves when the clock is
+  corrected, which would look like a reboot. A machine without it, such as a developer's Mac, sends ping
+  replies without `bootId`.
+
 ## agent/pravah_agent/services/snapshot_upload_service.py
 
 - **The picture goes over HTTPS, the request over MQTT.** A full camera frame (886 KB measured on
@@ -1338,6 +1359,13 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   state to disk, and `strict` would need each path listed.
 - **Memory is not capped.** Measure it on the box first (`systemctl status pravah-agent`,
   `Memory:`) before setting `MemoryMax`.
+
+## deploy/pravah-agent-reboot.rules
+
+- **Grants `pravah` reboot and nothing else.** It covers the case where someone else is logged in
+  (`reboot-multiple-sessions`) but not `ignore-inhibit`, so a blocking inhibitor lock still refuses the
+  reboot. A delaying lock only postpones it, so do not assume a package upgrade is protected. The rule
+  applies to every process of that user, not only the agent.
 
 ## deploy/pravah-app.service
 
