@@ -1417,3 +1417,43 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   picture, only a successful upload does.
 - **Names are checked** (`<32 hex>.png`) before any file is touched, so the read and discard routes cannot be pointed
   at another path.
+
+## On-site camera view (onsite_view/ and rtsp_sequential/streaming/live_view.py)
+
+A person at the station, with no platform access, aims the camera from a phone.
+
+- **The picture comes through the box** because the camera is on a private cable. The app relays it from
+  `/api/camera/live_view`, so the camera password never leaves the app.
+- **Measurement pauses while a view is open.** The cycle stops the capture in progress, discards that clip and
+  waits. The pause lasts exactly as long as the stream, so a crashed viewer cannot leave measurement paused.
+  The camera is then only asked for one stream; `CAMERA_RELEASE_WAIT_S` gives the capture time to let go.
+- **5 pictures a second, 960 px wide** (`LIVE_VIEW_FRAMES_PER_SECOND`, `LIVE_VIEW_WIDTH_PX`): enough to aim
+  a camera, on a box that may still be measuring the previous clip.
+- **Wi-Fi turns on** when the service starts within 5 minutes of power-up, and on a press of the power button.
+  **It turns off** on Done, after 10 minutes without a visit, or 30 minutes in all.
+- **One address on every box, `http://pravah.lan/camera/calibrate`.** The box's own `dnsmasq` answers
+  for the name (`deploy/pravah-onsite-view.dnsmasq.conf`), so no domain or internet is needed; the Wi-Fi
+  name tells boxes apart. A dotted name because phone browsers may search for a bare word. Port 80, so no
+  port is typed, which is what `CAP_NET_BIND_SERVICE` is for.
+- **A separate service** (`pravah-onsite-view`), so the app keeps listening only on the box itself. The page is
+  served only while Wi-Fi is on, on the Wi-Fi address, and has no controls but Done.
+- **Three presses within 3 s shut the box down** (`PressCounter`). Presses are counted by the time the kernel
+  stamped on them, so presses made while Wi-Fi is still coming on are not lost. Two reports within 0.1 s are
+  one press, in case both button devices report it. The stamps use the monotonic clock, and recorded presses
+  stamped later than the newest one are dropped: on the wall clock a correction backwards let one tap finish
+  an old count and shut the box down. Holding is not used: the button may report no release,
+  and a long hold cuts the power anyway. There is no shutdown from the platform, because nothing remote can
+  start the box again.
+- **Both power button devices are read**, because a PC has two and either may report the press.
+  `HandlePowerKey=ignore` stops the press from shutting the box down; holding the button still cuts power.
+- **Nothing may stall for good.** A phone that stops reading is dropped after 10 s
+  (`PageRequestHandler.timeout`), a camera that sends nothing after 10 s (`LIVE_VIEW_LONGEST_SILENCE_S`),
+  `nmcli` gives up before the command is killed (`--wait 20`), and a Wi-Fi that would not turn off is retried.
+- **The page asks whether its picture is still arriving**, because a phone browser can keep showing the last
+  frame of a stream that ended, and someone would aim the camera by it.
+- **The firewall** (`deploy/pravah-onsite-view.nft`) lets a phone reach only the page, DHCP and DNS. The box
+  forwards nothing between any ports, so a phone cannot reach the camera or the router, or browse over the SIM (only its name lookups are passed
+  on by `dnsmasq`), and
+  the forwarding that shared mode switches on does not turn the box into a router. It is loaded before the
+  service starts, so without `nftables` the Wi-Fi never comes on.
+- **The polkit rule** lets every process of `pravah` turn network connections on and off, not only this one.

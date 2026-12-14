@@ -8,6 +8,7 @@ from streaming.clip_integrity import check_clip_integrity
 from streaming.clip_manifest import mask_url_password
 from streaming.clip_queue import enqueue_clip
 from streaming.config import STREAM_TMP
+from streaming.live_view import count_started_live_views, live_view_is_open
 from streaming.session import batch_finished_event, session, session_lock, session_was_replaced, _slog
 from streaming.video_files import _cleanup_file
 
@@ -18,6 +19,7 @@ TRIM_TIMEOUT_S = 120
 FAILED_CAPTURE_BACKOFF_S = 5
 PROCESSING_POLL_S = 0.5
 PROCESSING_WAIT_LIMIT_S = 1800
+LIVE_VIEW_POLL_S = 0.5
 
 
 def build_capture_command(rtsp_url: str, duration_s: float, raw_path: pathlib.Path) -> list:
@@ -49,7 +51,7 @@ def _stop_process(process: subprocess.Popen) -> None:
 
 def _wait_for_capture(process: subprocess.Popen, deadline: float, stop_event: threading.Event) -> bool:
     while process.poll() is None:
-        if stop_event.is_set() or time.time() > deadline:
+        if stop_event.is_set() or live_view_is_open() or time.time() > deadline:
             _stop_process(process)
             return False
         time.sleep(CAPTURE_POLL_S)
@@ -92,6 +94,10 @@ def _rejection_reason(captured: bool, verdict) -> Optional[str]:
 
 
 def _record_and_hand_over_clip(rtsp_url: str, stop_event: threading.Event) -> bool:
+    while live_view_is_open():
+        if stop_event.wait(LIVE_VIEW_POLL_S):
+            return False
+    live_views_before_capture = count_started_live_views()
     with session_lock:
         if session["status"] not in ("running", "stopping"):
             return False
@@ -109,6 +115,10 @@ def _record_and_hand_over_clip(rtsp_url: str, stop_event: threading.Event) -> bo
     if stop_event.is_set():
         _cleanup_file(clip)
         return False
+    if count_started_live_views() != live_views_before_capture:
+        _slog(f"Batch {batch_idx}: the live view was opened while recording — clip discarded")
+        _cleanup_file(clip)
+        return True
     with session_lock:
         camera_was_replaced = (session["rtsp_url"] or rtsp_url) != rtsp_url
     if camera_was_replaced:

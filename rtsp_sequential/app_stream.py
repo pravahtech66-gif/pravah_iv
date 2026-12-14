@@ -47,6 +47,7 @@ from streaming.camera_address import (
     station_change_lock,
 )
 from streaming.single_frame import grab_single_frame
+from streaming.live_view import LIVE_VIEW_MIMETYPE, stream_live_view
 from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
 from streaming.station_state import load_station_state, mark_station_stopped, save_station_state
 from streaming.gcp_apply import GcpApplyError, build_pipeline_config
@@ -387,6 +388,14 @@ def api_camera_address_replace():
     replace_camera_address(rtsp_url)
     _slog("Camera address replaced")
     return jsonify({"ok": True})
+
+
+@app.route("/api/camera/live_view", methods=["GET"])
+def api_camera_live_view():
+    rtsp_url = known_camera_address()
+    if not rtsp_url:
+        return jsonify({"ok": False, "error": "no camera address is set on this box"}), 503
+    return Response(stream_with_context(stream_live_view(rtsp_url)), mimetype=LIVE_VIEW_MIMETYPE)
 
 
 @app.route("/api/stream/gcps/apply", methods=["POST"])
