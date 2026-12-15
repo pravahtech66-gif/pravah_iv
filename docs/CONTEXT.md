@@ -537,7 +537,9 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
   still knows what to fall back to.
 - **Settling after Stop keeps the station stopped.** A clip that finishes after Stop still confirms or rejects its
   candidate, and the state is saved with `running: false` when the session is stopping or stopped. The save happens
-  under `session_lock`, so a Stop cannot slip in between reading the status and writing the file.
+  under `session_lock`, and in `rtsp_sequential/` every other writer of the state file (start, Stop, clip-length change,
+  GCP apply) also reads the session and writes the file under that lock, so a Stop cannot land between another
+  writer's status read and its write. In `rtsp/` the Stop route still calls `mark_station_stopped` outside the lock.
 - **A disk failure while rejecting is logged, not raised.** `reject_gcp_candidate` is called from the processor's
   error handler, where an exception would end the processor thread while capture carried on.
 - **No fallback for the very first GCP set**: with no previous config there is nothing to go back to,
@@ -1054,7 +1056,9 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
   reference photos and the results outbox hang off `STATE_DIR` on the disk instead (see `deploy/pravah-app.service`). Nothing
   lands in the application folder, and no video is written to the box's disk. `MPLCONFIGDIR` is pointed there too so the chart library's font cache is not written to the
   home folder. `clear_session_files` empties results, stream temp, queue and buffer but keeps the reference photo, because the wizard saves the photo
-  before the session starts; `clear_work_directory` removes everything and runs at exit.
+  before the session starts; `clear_work_directory` removes everything and runs at a normal interpreter exit (Ctrl+C). systemd stops the
+  app with SIGTERM, which ends Python without running `atexit` handlers, so under the service the work directory stays in RAM until the next
+  session start clears the session folders or the box reboots.
   `discard_unfinished_state_writes` runs once at start-up, before any writer, and removes the `*.tmp` files a power cut leaves in
   `STATE_DIR`.
 - `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_capture_times` hands each clip's raw capture
@@ -1075,9 +1079,28 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
   session was replaced does none of the signalling or clearing and adds nothing to the new session's results; its measurement is still queued for the
   platform. New GCPs that are proved or rejected by a clip that finishes after Stop are still settled (see `gcp_candidate.py`). The overlay picture is
   The audit-copy code stays; it never runs because the session's audit folder is always `None`.
+  `SESSION_RESULTS_MAX_COUNT = 1000`: `_record_session_result` keeps only the most recent 1000 results in `session["results"]`
+  (about 17 hours at one clip a minute) and drops the oldest, because the box runs for months without a restart and the list was
+  never trimmed. `/api/stream/results` returns at most that many, and `total_batches_processed` in the status poll stops at 1000.
+  The platform does not read this list; every result is queued in the outbox, which has its own cap. `rtsp/streaming/processor.py`
+  has the same unbounded list and is not changed: `rtsp/` runs attended sessions, not the box. The exit clean-up checks that the
+  session was not replaced and clears its folders under one hold of `session_lock`, so a start that installs its stop event in between
+  cannot have its folders cleared. A start still creates its folders before it installs that stop event, so a processor that exits in that
+  short gap can still remove them.
 - `app_stream.py`: the start route stops the always-on recorder used by the wizard, clears the session files and starts the cycle thread; the Desktop audit folder and
   the Desktop-writable check are gone; the four routes that wrote to the Desktop answer 403. A clip length changed with `PATCH /api/stream/config`
   is saved, so a restart resumes with it.
+  `_save_session_station_state` writes the state file from the session's own values and must be called with `session_lock` held. Every
+  write of the state file here goes through it under that lock, in the same hold as the status read it depends on: `api_stream_stop` sets
+  `stopping` and saves `running: false`; `api_stream_config` saves `running: true` only if the session is still running; `_launch_session`
+  saves with `running` taken from the status at that moment, so a Stop that came in while the threads were starting is kept; and
+  `_apply_pipeline_config_to_running_session` chooses the fallback from the current candidate, installs the reference picture, swaps the
+  config and saves, all in one hold, so the fallback is the latest proven set and a Stop cannot be overwritten. The Stop route no longer
+  calls `station_state.mark_station_stopped`, which re-read the file and could write back a config or candidate older than the session's.
+  The file I/O under the lock is a few small writes, as `gcp_candidate.confirm_gcp_candidate` already does.
+  `_gcp_candidate_for_new_config` is the fallback choice shared by the running and the stopped path: an unproven candidate keeps
+  its own fallback, so two applies in a row never fall back to a set that was itself never proven; otherwise the current config
+  becomes the fallback and its reference picture is kept; with no config there is nothing to fall back to.
 - Tests: see docs/SEQUENTIAL_MODE.md for the two existing test files whose expectations changed and why.
 
 ---
@@ -1303,6 +1326,9 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   stay on the SSD. "Sent" means acknowledged, not published: a publish that reaches the broker but is never
   stored by the platform must be sent again.
 - **No `ProtectHome`:** unlike the agent, the app runs from `/home/pravah` (code and venv).
+- **`UMask=0077`:** everything the app creates is readable by `pravah` only. `/dev/shm` is readable by every local user, and
+  the work directory there holds ffmpeg's `ffmpeg.log`, which can name the camera address with its password, and the clips;
+  the state directory holds the same address in `station_state.json`. The agent runs as the same user and reads the app over HTTP.
 
 ## deploy/assemble_box_app.py
 

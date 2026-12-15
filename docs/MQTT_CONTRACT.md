@@ -139,6 +139,8 @@ X-Image-Height: 1440
 ```
 
 The body is the JPEG. `X-Snapshot-Id` names the full-resolution frame the box keeps (its last 5).
+The box keeps them in RAM, so a box reboot discards every held snapshot: a GCP apply naming one
+then gets 404 (`snapshot_expired`), and the platform must take a new snapshot.
 `X-Source-*` is that frame's size and `X-Image-*` the size of the picture sent. A click at (x, y) on
 the sent picture is at (x, y) × `X-Source-Width` / `X-Image-Width` on the stored frame.
 
