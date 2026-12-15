@@ -165,6 +165,7 @@ def test_the_overlay_picture_of_a_measured_clip_is_kept_for_upload_while_the_out
 
     report = results_outbox.list_unreported_results(1)[0]
     assert results_outbox.read_result_photo(report["arrowPhotoName"]) == b"overlay-png"
+    environment.monkeypatch.setattr(results_outbox.time, "time", lambda: 4102444800.0)
     assert results_outbox.list_result_photos(10) == [report["arrowPhotoName"]]
     assert list(environment.output_dir.iterdir()) == []
 

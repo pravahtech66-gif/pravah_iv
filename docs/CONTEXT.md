@@ -1227,10 +1227,14 @@ behave alike; keep the two in step when either changes.
   on arrival order. `rtsp/` ignores the parameter and lists oldest first; only `rtsp_sequential/` (the box
   app) supports it.
 - **A result's picture is published as a key, never as the image.** The app stores the clip's
-  velocity-vector PNG (`*_camera_overlay_quasi.png`) next to the result, under the result's id, and the report
-  from the app names it `arrowPhotoName`. The service replaces that with `arrowPhotoKey` (`<boxId>/<name>`) only
+  velocity-vector PNG (`*_camera_overlay_quasi.png`) next to the result, under a name derived from its interval, and the report
+  from the app names it `arrowPhotoName`. The service replaces that with `arrowPhotoKey` only
   when `report_photo_keys` is on, which `__main__` sets when `PRAVAH_PHOTO_UPLOAD_BASE_URL` is configured, so a box
-  that cannot upload never advertises a picture. The report is not held back by the picture: it is published as
+  that cannot upload never advertises a picture. The key is the full object path as the uploader stores it:
+  the photo store address's folder (`photo_store_folder`, from `result_photo_uploader.photo_store_folder`, slashes
+  trimmed), then the box id, then the name, so address `https://store/arrow-photos/` gives
+  `arrow-photos/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`; an address with no folder gives `<boxId>/<name>.png`. The name is the interval's, so every result of one interval reports the same key. The platform and
+  any other service can use it as is, with no knowledge of the address. The report is not held back by the picture: it is published as
   soon as it is queued and the picture follows on its own track (`result_photo_upload_service.py`).
 - **The platform must tolerate duplicates** (it keys on `resultId`). A duplicate is expected whenever
   an acknowledgement is lost or the app could not delete the result.
@@ -1249,19 +1253,43 @@ behave alike; keep the two in step when either changes.
 - **Its own thread and its own queue, apart from the results.** Pictures are about 100 to 300 KB (an estimate: the
   1920 by 1080 plot has not been measured on the box) against under 1 KB for a result, so they must not share the
   report's acknowledgement loop: a slow or down photo store must never delay a measurement reaching the platform.
-- **Delete only after the store accepted it.** The app keeps each picture on the SSD until the agent has `PUT` it
-  and got a 2xx, then the agent asks the app to discard it. A failed upload leaves it for the next poll, so an outage
+- **Delete only after the store accepted it, and only if it is still the bytes that were uploaded.** The app keeps each
+  picture on the SSD until the agent has `PUT` it and got a 2xx, then the agent asks the app to discard it, sending the
+  sha256 of the bytes it read. A 409 (`ResultPhotoChangedError`: a late clip replaced the slot's picture after the read)
+  is not a failure: the service leaves the file, records no hold and no backoff, and uploads it again on the next round
+  under the same key, since an ended slot is listed again. A failed upload leaves it for the next poll, so an outage
   of the store or of the network loses nothing (until the cap below).
 - **2 pictures per 5 s poll, newest first** (about 0.4 a second), the same reasoning as the results' 2 a second: a
   backlog after an outage must not flood the store, and the newest picture is the one a person is looking at.
-- **One failure stops the poll** (the loop catches it, logs once on the first failure and once on recovery) so a
-  down store is tried once per 5 s, not once per waiting picture. Recovery means an upload succeeded, not merely that a poll had nothing to try.
-- **A picture that failed is left alone for `PHOTO_RETRY_INTERVAL_SECONDS` (60)** and the list is asked for that many more names. Without this,
-  one picture the store refuses or the app cannot read stayed at the head of every poll and nothing older was ever uploaded.
+- **One failure stops the poll** (the loop catches it, logs once on the first failure and once on recovery), not once per
+  waiting picture. Recovery means an upload succeeded, not merely that a poll had nothing to try.
+- **A round that failed and uploaded nothing starts a service-wide backoff** (`_run_photo_upload_round` returns the wait
+  that `_upload_pending_photos_forever` sleeps). It starts at `FAILURE_BACKOFF_INITIAL_SECONDS` (60), doubles on each
+  consecutive such round up to `FAILURE_BACKOFF_MAX_SECONDS` (30 min), and goes back to 60 s as soon as a round uploads
+  anything, even a round that then fails on a later picture. Otherwise the poll stays at 5 s. A store that is reachable but
+  refuses every `PUT` still receives the whole picture each time, so polling it every 5 s cost about a picture per 5 s of
+  SIM data (around 5 GB a day); the backoff caps that at about one picture per 30 min. Every failure counts, the app being
+  unreachable included, because one rule is simpler and a late picture costs nothing: the result it belongs to is reported
+  on its own track.
+- **Any exception for a picture holds that picture** (`_hold_failed_photo`, called from `upload_pending_photos` for any
+  `Exception`), and the loop catches any exception too (`except Exception` in `_run_photo_upload_round`), logs unexpected
+  ones with their traceback, and waits out the same backoff. Before, only `LocalAppError` and `ResultPhotoUploadError` were
+  caught, so an unexpected error such as `http.client.InvalidURL` ended the daemon thread silently and no picture was
+  uploaded again until the agent restarted.
+- **A picture that failed is held, and the hold doubles per picture**: `PHOTO_RETRY_INTERVAL_SECONDS` (60) after its first
+  failure, then twice the previous hold each time it fails again, up to `FAILURE_BACKOFF_MAX_SECONDS`. The list is asked for as
+  many more names as pictures are held. A failure record older than `FORGET_PHOTO_FAILURE_AFTER_SECONDS` (1 h) is dropped,
+  so the records of pictures the app has since pruned do not pile up.
+- **Released pictures go behind fresh ones** (`upload_pending_photos` tries never-failed names first, then released held
+  names, oldest failure first). The first backoff equals the first hold, so a held picture is released by the very next
+  round; at the head of the list it would fail first every round, and since a round stops at its first failure nothing
+  behind it would ever be reached. Ordering it last lets the other pictures drain at the normal 5 s poll while it waits.
 - **The address is a setting, not the message's:** `PRAVAH_PHOTO_UPLOAD_BASE_URL`, `https` unless local, like the
-  platform address. The shipped value in `deploy/agent.env.example` is a placeholder on the reserved `.invalid` domain: the file is
-  installed as it is, and a made-up S3 bucket name could be registered by anyone, who would then receive the pictures.
-  Until a real address is set, uploads fail and the pictures wait on the box. The upload is an unauthenticated `PUT`; real S3 needs a presigned URL or signed requests, which is decided when
+  platform address. `deploy/agent.env.example` ships it blank, like `PRAVAH_PLATFORM_BASE_URL`: the file is installed as
+  it is, and a placeholder address made `__main__` turn on `report_photo_keys`, so every report advertised an
+  `arrowPhotoKey` for a picture that was never uploaded (a made-up S3 bucket name was worse still: anyone could register it
+  and receive the pictures). Blank means not set: no keys are reported, no uploader is started, and the pictures wait on
+  the box, the oldest dropped past the app's `RESULT_PHOTOS_MAX_COUNT`. The upload is an unauthenticated `PUT`; real S3 needs a presigned URL or signed requests, which is decided when
   the bucket exists.
 
 ## agent/pravah_agent/web_clients/local_app_client.py
@@ -1356,5 +1384,50 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 - **At most 500 pictures wait** (`RESULT_PHOTOS_MAX_COUNT`), oldest dropped, which bounds the SSD use to roughly
   150 MB at the estimated size. Pictures are independent of results: acknowledging a result does not delete its
   picture, only a successful upload does.
-- **Names are checked** (`<32 hex>.png`) before any file is touched, so the read and discard routes cannot be pointed
-  at another path.
+- **Names are checked** (`RESULT_PHOTO_NAME_PATTERN`) before any file is touched, so the read and discard routes cannot
+  be pointed at another path. It accepts the slot name `<slotStartEpochSeconds>-<intervalMinutes>.png` and the older
+  `<32 hex>.png` (result id) name, so pictures stored by earlier versions on deployed boxes are still listed, read and
+  uploaded; an old name counts as a slot that ended at its file time and is listed, uploaded and dropped like any other.
+- **One picture per interval, one key per interval** (`_store_result_photo`, `list_result_photos`). The interval is the
+  station setting in `arrow_photo_interval.py` (default 6 h, at least 30 min). The picture is stored as
+  `<slotStartEpochSeconds>-<intervalMinutes>.png`, where the slot is `floor(result["ts"] / interval seconds) * interval
+  seconds`, computed from the result's measurement time and not the file time, so a late clip lands in the slot it was
+  measured in. `os.replace` overwrites the slot's file atomically, so the newest run of a slot wins without any
+  clean-up pass, and every result of the slot reports that same name, so the key is exact: it names the object that the
+  agent uploads once the slot has ended. Slots start at the epoch, so with an interval that does not divide 1440 minutes
+  they do not line up with UTC midnight (6 h slots do: 00:00, 06:00, 12:00, 18:00 UTC; 5 h slots do not), and they do not
+  drift with restarts. `list_result_photos` decides that a slot has ended from the name (`slotStart + minutes * 60 <=
+  now`), never from the file time, and lists only ended slots, newest first; the picture of the running slot waits. A
+  slot with no picture uploads nothing and nothing is carried into the next one. The 500-picture cap (newest slots kept)
+  and the agent's upload backoff are unchanged and work on whatever this lists.
+- **Changing the interval later does not merge or delete existing files.** A new name carries its own interval
+  (`...-360.png` and `...-30.png` can coexist and even cover the same time), so a photo stored under the old setting
+  keeps the key its results were already reported with, and the platform never sees a key whose object was renamed.
+  The price is that around a change two photos can cover overlapping time, which is harmless.
+- **A late clip can overwrite a photo the agent has already read.** A clip whose measurement time falls in an already
+  ended slot replaces that slot's file; if the replacement lands between the agent's read and its discard, a plain delete
+  would drop a picture that was never uploaded. `discard_result_photo` therefore takes the sha256 of the bytes the agent
+  read (`?sha256=` on the `DELETE` route) and, under `_photo_files_lock`, which `_store_result_photo` holds around the
+  `os.replace`, compares it with the file and refuses with `ResultPhotoChangedError` (409 from the route) when it
+  differs. The agent leaves the file and uploads it again next round (see `result_photo_upload_service.py`). A call
+  without `sha256` still deletes unconditionally, so a caller that does not send it keeps working but is exposed to the race.
+
+## rtsp_sequential/streaming/arrow_photo_interval.py
+
+- **A file of its own in `PRAVAH_STATE_DIR` (`arrow_photo_interval.json`), not part of `station_state.json`.** The
+  setting must be savable before any session has started, and `load_station_state` returns nothing until a camera
+  address is saved; the station state is also rewritten at ten call sites that would all have to carry the value.
+- **The 30-minute floor is enforced twice.** `is_valid_arrow_photo_interval_minutes` makes the route refuse
+  anything that is not a whole number of at least 30 (400); `load_arrow_photo_interval_minutes` raises a stored value
+  below 30 to 30 and answers the default for a missing or unreadable file, so a hand-edited file cannot make pictures
+  upload faster than that. There is no upper limit on the box; the slider in the UI stops at 24 h.
+- **The UI control** (`arrowPhotoIntervalControl` in the stream dashboard bar, `dashboard.js`) is hidden until
+  `GET /api/arrow-photo/interval` answers, so the base `rtsp/` app, which has no such route, shows nothing. The label
+  always shows a value the slider can hold: a saved value that is not a multiple of the slider's step (30) is rounded
+  to the step for display, and when the `PUT` fails (a 400 or no answer) `saveArrowPhotoInterval` re-reads the saved
+  value with the `GET` and shows that, instead of leaving the unsaved value on screen.
+- **Slots start at the epoch, not at midnight.** A slot's start is a multiple of the interval counted from 1970-01-01
+  00:00 UTC, so slots coincide with UTC midnight only when the interval divides 1440 minutes (30, 60, 120, 180, 240, 360,
+  480, 720, 1440 do; 90, 300 or 420 do not). Both the box and a platform building the key use the same arithmetic.
+
+- **`results_outbox` future-dated photo slots:** a photo whose slot starts more than one interval ahead of the box clock (the clock was wrong at boot and NTP later fixed it) is listed at once, not hidden until real time catches up, so it cannot block or outlive the 500-photo cap. A slot at most one interval ahead still waits.

@@ -48,7 +48,12 @@ from streaming.station_state import load_station_state, mark_station_stopped, sa
 from streaming.gcp_apply import GcpApplyError, build_pipeline_config
 from streaming.gcp_candidate import keep_previous_reference_for_candidate, new_gcp_candidate
 from streaming.results_outbox import (
-    acknowledge_result, discard_result_photo, list_result_photos, list_unreported_results, read_result_photo,
+    ResultPhotoChangedError, acknowledge_result, discard_result_photo, list_result_photos, list_unreported_results, read_result_photo,
+)
+from streaming.arrow_photo_interval import (
+    ARROW_PHOTO_INTERVAL_MINUTES_MAXIMUM, ARROW_PHOTO_INTERVAL_MINUTES_MINIMUM, is_valid_arrow_photo_interval_minutes,
+    load_arrow_photo_interval_minutes,
+    save_arrow_photo_interval_minutes,
 )
 from streaming.processor import _processor_thread
 
@@ -437,6 +442,23 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
         raise GcpApplyError(503, f"could not start processing: {failure}") from failure
 
 
+@app.route("/api/arrow-photo/interval", methods=["GET"])
+def api_arrow_photo_interval_get():
+    return jsonify({"interval_minutes": load_arrow_photo_interval_minutes()})
+
+
+@app.route("/api/arrow-photo/interval", methods=["PUT"])
+def api_arrow_photo_interval_save():
+    body = request.get_json(force=True, silent=True)
+    interval_minutes = body.get("interval_minutes") if isinstance(body, dict) else None
+    if not is_valid_arrow_photo_interval_minutes(interval_minutes):
+        return jsonify(
+            {"error": f"interval_minutes must be a whole number from {ARROW_PHOTO_INTERVAL_MINUTES_MINIMUM} to {ARROW_PHOTO_INTERVAL_MINUTES_MAXIMUM}"}
+        ), 400
+    save_arrow_photo_interval_minutes(interval_minutes)
+    return jsonify({"ok": True, "interval_minutes": interval_minutes})
+
+
 def _install_gcp_reference(snapshot_id):
     stored_snapshot = SNAPSHOT_DIR / f"{snapshot_id}.jpg"
     try:
@@ -468,7 +490,11 @@ def api_result_photo_read(photo_name):
 
 @app.route("/api/results/photos/<photo_name>", methods=["DELETE"])
 def api_result_photo_discard(photo_name):
-    if not discard_result_photo(photo_name):
+    try:
+        discarded = discard_result_photo(photo_name, request.args.get("sha256"))
+    except ResultPhotoChangedError:
+        return jsonify({"ok": False, "error": "photo changed since it was read"}), 409
+    if not discarded:
         return jsonify({"ok": False, "error": "unknown photo"}), 404
     return jsonify({"ok": True})
 

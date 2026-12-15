@@ -50,3 +50,4 @@ def isolate_station_files(tmp_path, monkeypatch):
     monkeypatch.setattr(streaming_config, "GCP_REFERENCE_PREVIOUS_PATH", tmp_path / "gcp_reference_previous.jpg")
     monkeypatch.setattr(streaming_config, "RESULTS_OUTBOX_DIR", tmp_path / "results_outbox")
     monkeypatch.setattr(streaming_config, "RESULT_PHOTOS_DIR", tmp_path / "result_photos")
+    monkeypatch.setattr(streaming_config, "ARROW_PHOTO_INTERVAL_PATH", tmp_path / "arrow_photo_interval.json")

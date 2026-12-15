@@ -11,7 +11,7 @@ from pravah_agent.services.results_report_service import ResultsReportService
 from pravah_agent.services.snapshot_upload_service import SnapshotUploadService
 from pravah_agent.web_clients.local_app_client import LocalAppClient
 from pravah_agent.web_clients.platform_snapshot_uploader import PlatformSnapshotUploader
-from pravah_agent.web_clients.result_photo_uploader import ResultPhotoUploader
+from pravah_agent.web_clients.result_photo_uploader import ResultPhotoUploader, photo_store_folder
 
 log = logging.getLogger("pravah_agent")
 
@@ -28,7 +28,11 @@ def main() -> None:
     local_app_client = LocalAppClient(settings.local_app_base_url)
     GcpApplyService(mqtt_client, settings.box_id, local_app_client)
     ResultsReportService(
-        mqtt_client, settings.box_id, local_app_client, report_photo_keys=bool(settings.photo_upload_base_url)
+        mqtt_client,
+        settings.box_id,
+        local_app_client,
+        report_photo_keys=bool(settings.photo_upload_base_url),
+        photo_store_folder=photo_store_folder(settings.photo_upload_base_url),
     ).start()
     if settings.photo_upload_base_url:
         ResultPhotoUploadService(

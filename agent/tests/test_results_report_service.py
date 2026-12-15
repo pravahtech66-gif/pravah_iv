@@ -195,6 +195,20 @@ def test_a_report_with_a_photo_is_published_with_the_photo_key_when_photo_keys_a
     assert "arrowPhotoName" not in published
 
 
+def test_the_photo_key_is_the_full_object_path_including_the_photo_store_folder(local_app):
+    app = local_app(results=[PHOTO_REPORT])
+    mqtt_client = FakeIotMqttClient()
+    service = ResultsReportService(
+        mqtt_client, BOX_ID, LocalAppClient(app.base_url), Clock(), ThreadPoolExecutor(max_workers=1),
+        report_photo_keys=True, photo_store_folder="/arrow-photos/",
+    )
+
+    service.publish_pending_results()
+
+    published = json.loads(mqtt_client.published_messages[0][1])
+    assert published["arrowPhotoKey"] == f"arrow-photos/{BOX_ID}/{'a' * 32}.png"
+
+
 def test_a_report_with_a_photo_is_published_without_it_when_photo_keys_are_off(local_app):
     mqtt_client, service = make_service(local_app(results=[PHOTO_REPORT]))
 
