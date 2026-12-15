@@ -1,6 +1,7 @@
 import http.client
 import json
 from dataclasses import dataclass
+from typing import Optional
 from urllib.parse import urlsplit
 
 from pravah_agent.datamodels.captured_snapshot import CapturedSnapshot
@@ -10,13 +11,18 @@ GCP_APPLY_TIMEOUT_SECONDS = 10
 CAPTURE_SNAPSHOT_PATH = "/api/stream/snapshot/capture"
 APPLY_GCPS_PATH = "/api/stream/gcps/apply"
 RESULTS_OUTBOX_PATH = "/api/results/outbox"
+BOX_STATE_PATH = "/api/box/state"
+BOX_STATE_TIMEOUT_SECONDS = 1
+FRAME_UNREADABLE_CODE = "frame_unreadable"
+KNOWN_REJECTION_CODES = frozenset({"camera_not_live", "frame_unreadable", "snapshot_expired", "no_station_setup"})
 
 
 class SnapshotCaptureError(Exception):
-    def __init__(self, status: int, reason: str):
+    def __init__(self, status: int, reason: str, rejection_code: Optional[str] = None):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.rejection_code = rejection_code
 
 
 class LocalAppError(Exception):
@@ -27,6 +33,7 @@ class LocalAppError(Exception):
 class GcpApplyOutcome:
     status: int
     reason: str
+    rejection_code: Optional[str] = None
 
 
 class LocalAppClient:
@@ -53,7 +60,10 @@ class LocalAppClient:
         finally:
             connection.close()
         if response.status == 503:
-            raise SnapshotCaptureError(503, "the camera has no recent frame")
+            rejection_code = _read_rejection_code(body)
+            if rejection_code == FRAME_UNREADABLE_CODE:
+                raise SnapshotCaptureError(503, "the box could not read the camera's latest frame", rejection_code)
+            raise SnapshotCaptureError(503, "the camera has no recent frame", rejection_code)
         if response.status != 200:
             raise SnapshotCaptureError(500, f"the local app answered {response.status}")
         snapshot_id = response.getheader("X-Snapshot-Id")
@@ -82,8 +92,28 @@ class LocalAppClient:
         if status == 200:
             return GcpApplyOutcome(200, "applied")
         if status in (400, 404, 503):
-            return GcpApplyOutcome(status, str(response_body.get("error", "")))
+            return GcpApplyOutcome(
+                status, str(response_body.get("error", "")), _known_rejection_code(response_body.get("code"))
+            )
         return GcpApplyOutcome(500, f"the local app answered {status}")
+
+    def read_box_state(self) -> Optional[dict]:
+        try:
+            status, response_body = self._call_json("GET", BOX_STATE_PATH, timeout_seconds=BOX_STATE_TIMEOUT_SECONDS)
+        except LocalAppError:
+            return None
+        if status != 200:
+            return None
+        camera_live = response_body.get("cameraLive")
+        preview_age_seconds = response_body.get("previewAgeSeconds")
+        sensor_fault = response_body.get("sensorFault")
+        sensor_fault_since_epoch_seconds = response_body.get("sensorFaultSinceEpochSeconds")
+        return {
+            "cameraLive": camera_live if isinstance(camera_live, bool) else None,
+            "previewAgeSeconds": _number_or_none(preview_age_seconds),
+            "sensorFault": sensor_fault if isinstance(sensor_fault, bool) else None,
+            "sensorFaultSinceEpochSeconds": _number_or_none(sensor_fault_since_epoch_seconds),
+        }
 
     def list_unreported_results(self, limit: int) -> list:
         status, response_body = self._call_json("GET", f"{RESULTS_OUTBOX_PATH}?limit={limit}")
@@ -117,3 +147,19 @@ class LocalAppClient:
         except ValueError:
             parsed_body = {}
         return response.status, parsed_body if isinstance(parsed_body, dict) else {}
+
+
+def _number_or_none(value) -> Optional[float]:
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _read_rejection_code(raw_body: bytes) -> Optional[str]:
+    try:
+        parsed_body = json.loads(raw_body) if raw_body else {}
+    except ValueError:
+        return None
+    return _known_rejection_code(parsed_body.get("code")) if isinstance(parsed_body, dict) else None
+
+
+def _known_rejection_code(rejection_code) -> Optional[str]:
+    return rejection_code if isinstance(rejection_code, str) and rejection_code in KNOWN_REJECTION_CODES else None

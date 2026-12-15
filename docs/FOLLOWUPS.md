@@ -70,3 +70,8 @@ test first).
    Playwright harness (`rtsp/automation/`) was deleted on 2026-09-29: it predated
    the JS module split, so its `startStream(cfg)` call ignored the calibration and
    every run failed with "At least 4 GCP pairs are required".
+
+12. **Any pipeline error on the first clip with new GCPs rejects them** (PR #5 review item 2).
+   `reject_gcp_candidate` runs for every exception from `run_pipeline`, including ones unrelated to
+   the GCPs (decode error, out of memory). Deliberately unchanged until the owner picks an option;
+   see `docs/PR5_FOLLOWUP_PROPOSALS.md`, which also holds the other open PR #5 decisions.

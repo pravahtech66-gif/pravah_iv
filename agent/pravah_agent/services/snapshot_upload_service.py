@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 from pravah_agent.datamodels.snapshot_request_message import SnapshotRequestMessage
 from pravah_agent.iot.iot_mqtt_client import IotMqttClient
-from pravah_agent.services.request_freshness import MAX_REQUEST_AGE_SECONDS, request_is_stale
+from pravah_agent.services.request_freshness import describe_request_timing_problem
 from pravah_agent.web_clients.local_app_client import LocalAppClient, SnapshotCaptureError
 from pravah_agent.web_clients.platform_snapshot_uploader import (
     PlatformConnection,
@@ -48,8 +48,9 @@ class SnapshotUploadService:
         request = _read_snapshot_request(topic, payload)
         if request is None:
             return
-        if request_is_stale(request.sent_at, self._now_provider):
-            log.warning("Ignoring snapshot request %s: it is older than %d seconds", request.request_id, MAX_REQUEST_AGE_SECONDS)
+        timing_problem = describe_request_timing_problem(request.sent_at, self._now_provider)
+        if timing_problem is not None:
+            log.warning("Ignoring snapshot request %s: %s", request.request_id, timing_problem)
             return
         self._executor.submit(self._upload_snapshot, request)
 
@@ -59,7 +60,7 @@ class SnapshotUploadService:
             snapshot = self._local_app_client.capture_snapshot(request.max_width_px)
         except SnapshotCaptureError as failure:
             log.warning("Snapshot %s failed on the box: %s", request.request_id, failure.reason)
-            self._publish_failure(request.request_id, failure.status, failure.reason)
+            self._publish_failure(request.request_id, failure.status, failure.reason, failure.rejection_code)
             pending_connection.discard_connection()
             return
         try:
@@ -73,10 +74,13 @@ class SnapshotUploadService:
             return
         log.info("Uploaded snapshot %s for request %s (%d bytes)", snapshot.snapshot_id, request.request_id, len(snapshot.jpeg))
 
-    def _publish_failure(self, request_id: str, status: int, reason: str) -> None:
-        failure_payload = json.dumps(
-            {"requestId": request_id, "status": status, "reason": reason}
-        ).encode("utf-8")
+    def _publish_failure(
+        self, request_id: str, status: int, reason: str, rejection_code: Optional[str] = None
+    ) -> None:
+        failure_body = {"requestId": request_id, "status": status, "reason": reason}
+        if rejection_code is not None:
+            failure_body["code"] = rejection_code
+        failure_payload = json.dumps(failure_body).encode("utf-8")
         self._mqtt_client.publish_message(self._reply_topic, failure_payload).add_done_callback(
             lambda publish_result: _log_failure_reply_outcome(request_id, publish_result)
         )

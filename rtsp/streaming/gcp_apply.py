@@ -1,11 +1,12 @@
 import math
 import re
-from typing import Any
+from typing import Any, Optional
 
 import cv2
 import numpy as np
 
 from streaming import config as streaming_config
+from streaming.rejection_codes import SNAPSHOT_EXPIRED
 
 SNAPSHOT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 MIN_GCP_COUNT = 4
@@ -14,10 +15,11 @@ ASPECT_RATIO_TOLERANCE = 0.01
 
 
 class GcpApplyError(Exception):
-    def __init__(self, status: int, reason: str):
+    def __init__(self, status: int, reason: str, rejection_code: Optional[str] = None):
         super().__init__(reason)
         self.status = status
         self.reason = reason
+        self.rejection_code = rejection_code
 
 
 def build_pipeline_config(request_body: dict) -> dict:
@@ -73,10 +75,10 @@ def _read_stored_snapshot_size(snapshot_id: str) -> tuple:
     try:
         stored_jpeg = snapshot_path.read_bytes()
     except OSError:
-        raise GcpApplyError(404, "the box no longer holds that snapshot") from None
+        raise GcpApplyError(404, "the box no longer holds that snapshot", SNAPSHOT_EXPIRED) from None
     stored_image = cv2.imdecode(np.frombuffer(stored_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
     if stored_image is None:
-        raise GcpApplyError(404, "the stored snapshot is not readable")
+        raise GcpApplyError(404, "the stored snapshot is not readable", SNAPSHOT_EXPIRED)
     height_px, width_px = stored_image.shape[:2]
     return width_px, height_px
 

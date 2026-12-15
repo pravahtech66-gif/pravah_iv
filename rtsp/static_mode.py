@@ -14,6 +14,7 @@ from streaming.config import cv2
 
 from piv import run_pipeline
 from sensor_reader import read_sensor_once
+from streaming.water_level_sensor import sensor_read_lock
 
 BASE_DIR = pathlib.Path(__file__).resolve().parent
 RESULTS_ROOT = BASE_DIR / "static" / "results"
@@ -118,7 +119,8 @@ def api_process():
     sensor_pre_log = []
     if cfg.get("sensor_enabled") is True and isinstance(cfg.get("sensor_config"), dict) and cfg["sensor_config"]:
         try:
-            distance_m, _ = read_sensor_once(cfg["sensor_config"])
+            with sensor_read_lock:
+                distance_m, _ = read_sensor_once(cfg["sensor_config"])
             cam_z = float(cfg.get("lens_position", [0, 0, 0])[2])
             cfg["h_a"] = cam_z - distance_m
             sensor_pre_log.append(f"h_a from sensor: distance={distance_m:.4f} m, camZ={cam_z:.4f} m "

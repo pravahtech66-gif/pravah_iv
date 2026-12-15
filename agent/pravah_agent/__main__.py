@@ -4,6 +4,7 @@ import sys
 
 from pravah_agent.config.settings_loader import AgentSettingsError, load_agent_settings
 from pravah_agent.iot.aws_iot_mqtt_client import AwsIotMqttClient
+from pravah_agent.services.clock_sync_monitor import ClockSyncMonitor
 from pravah_agent.services.gcp_apply_service import GcpApplyService
 from pravah_agent.services.ping_reply_service import PingReplyService
 from pravah_agent.services.results_report_service import ResultsReportService
@@ -21,11 +22,17 @@ def main() -> None:
     except AgentSettingsError as failure:
         log.error("%s", failure)
         sys.exit(1)
+    clock_sync_monitor = ClockSyncMonitor()
+    clock_sync_monitor.start()
     mqtt_client = AwsIotMqttClient(settings)
-    PingReplyService(mqtt_client, settings.box_id)
     local_app_client = LocalAppClient(settings.local_app_base_url)
+    PingReplyService(
+        mqtt_client, settings.box_id, local_app_client=local_app_client, clock_sync_monitor=clock_sync_monitor
+    )
     GcpApplyService(mqtt_client, settings.box_id, local_app_client)
-    ResultsReportService(mqtt_client, settings.box_id, local_app_client).start()
+    ResultsReportService(
+        mqtt_client, settings.box_id, local_app_client, clock_sync_monitor=clock_sync_monitor
+    ).start()
     if settings.platform_base_url:
         SnapshotUploadService(
             mqtt_client,

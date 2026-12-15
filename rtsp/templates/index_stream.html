@@ -42,6 +42,7 @@
   </div>
 </div>
 <div class="progress-bar"><div class="fill" id="progressFill" style="width:20%"></div></div>
+<div class="sensor-fault-banner" id="sensorFaultBanner" role="alert" hidden>Height sensor is not working. Using the last good reading.</div>
 
 <div class="step step-page active" id="step1">
   <div style="text-align:center;margin-bottom:8px;width:100%">
@@ -228,7 +229,7 @@
       <div class="sensor-toggle-row">
         <div class="sensor-toggle-left">
           <span class="sensor-toggle-label">Use external distance sensor</span>
-          <span class="sensor-toggle-sub">Modbus RTU / TCP · read once at session start · overrides manual input</span>
+          <span class="sensor-toggle-sub">Modbus RTU / TCP · read every 30 min · overrides manual input</span>
         </div>
         <button class="sensor-toggle-btn" id="sensorToggle" role="switch" aria-checked="false" aria-label="Enable external distance sensor" onclick="toggleSensor()">
           <span class="sensor-toggle-thumb"></span>

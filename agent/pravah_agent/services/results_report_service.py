@@ -6,6 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable, Optional
 
 from pravah_agent.iot.iot_mqtt_client import IotMqttClient
+from pravah_agent.services.clock_sync_monitor import ClockSyncMonitor
 from pravah_agent.web_clients.local_app_client import LocalAppClient, LocalAppError
 
 RESULTS_POLL_INTERVAL_SECONDS = 5
@@ -23,7 +24,9 @@ class ResultsReportService:
         local_app_client: LocalAppClient,
         monotonic_clock: Callable[[], float] = time.monotonic,
         executor: Optional[ThreadPoolExecutor] = None,
+        clock_sync_monitor: Optional[ClockSyncMonitor] = None,
     ):
+        self._clock_sync_monitor = clock_sync_monitor
         self._mqtt_client = mqtt_client
         self._local_app_client = local_app_client
         self._monotonic_clock = monotonic_clock
@@ -57,6 +60,8 @@ class ResultsReportService:
                 if published_at is not None and now - published_at < RESEND_INTERVAL_SECONDS:
                     continue
                 self._last_published_at[result_id] = now
+            if self._clock_sync_monitor is not None:
+                report = {**report, **self._clock_sync_monitor.current_clock_report_fields()}
             self._mqtt_client.publish_message(
                 self._report_topic, json.dumps(report).encode("utf-8")
             ).add_done_callback(lambda publish_result, result_id=result_id: self._allow_resend_if_refused(result_id, publish_result))

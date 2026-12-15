@@ -30,7 +30,9 @@ GCP_REFERENCE_PREVIOUS_PATH = RECORDINGS_DIR / "gcp_reference_previous.jpg"
 STATION_STATE_PATH = RECORDINGS_DIR / "station_state.json"
 RESULTS_OUTBOX_DIR = RECORDINGS_DIR / "results_outbox"
 RESULTS_OUTBOX_MAX_COUNT = 10000
-SENSOR_CONFIG_PATH = BASE_DIR / "sensor_config.json"
+SENSOR_SETTINGS_DIR = pathlib.Path(os.environ.get("PRAVAH_STATE_DIR", "/var/lib/pravah"))
+SENSOR_CONFIG_PATH = SENSOR_SETTINGS_DIR / "sensor_config.json"
+LEGACY_SENSOR_CONFIG_PATH = BASE_DIR / "sensor_config.json"
 DESKTOP = pathlib.Path.home() / "Desktop"
 BATCH_COOLDOWN_S = 300
 
