@@ -294,3 +294,27 @@ def test_sensor_ports_returns_fake_list(client, monkeypatch):
     resp = client.get("/api/sensor/ports")
     assert resp.status_code == 200
     assert resp.get_json() == {"ports": fake_ports}
+
+
+def test_a_stop_during_the_start_state_write_leaves_the_station_stopped(client, clean_state, fake_hw, monkeypatch):
+    import time
+    from streaming.station_state import load_station_state
+
+    real_save_station_state = app_stream.save_station_state
+    stop_threads = []
+
+    def save_with_a_stop_racing_it(*arguments, **keyword_arguments):
+        if keyword_arguments.get("running") and not stop_threads:
+            stopper = threading.Thread(target=lambda: app_stream.app.test_client().post("/api/stream/stop"))
+            stopper.start()
+            stop_threads.append(stopper)
+            time.sleep(0.2)
+        real_save_station_state(*arguments, **keyword_arguments)
+
+    monkeypatch.setattr(app_stream, "save_station_state", save_with_a_stop_racing_it)
+
+    client.post("/api/stream/start", json={"rtsp_url": "rtsp://cam"})
+    for stopper in stop_threads:
+        stopper.join(timeout=5)
+
+    assert load_station_state()["running"] is False

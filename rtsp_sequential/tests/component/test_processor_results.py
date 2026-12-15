@@ -240,3 +240,26 @@ def test_the_picture_of_another_clip_is_not_attached_to_a_result(processor_envir
     environment.run()
 
     assert "arrowPhotoName" not in results_outbox.list_unreported_results(1)[0]
+
+
+def test_session_results_keep_only_the_most_recent_ones(processor_environment):
+    processor = processor_environment.processor
+    with session_lock:
+        session["results"] = [{"batch": batch} for batch in range(processor.SESSION_RESULTS_MAX_COUNT)]
+
+    processor._record_session_result({"batch": processor.SESSION_RESULTS_MAX_COUNT}, processor_environment.stop_event)
+
+    with session_lock:
+        batches = [result["batch"] for result in session["results"]]
+    assert len(batches) == processor.SESSION_RESULTS_MAX_COUNT
+    assert batches[0] == 1
+    assert batches[-1] == processor.SESSION_RESULTS_MAX_COUNT
+
+
+def test_session_files_are_cleared_under_the_session_lock(processor_environment):
+    environment = processor_environment
+    lock_held_while_clearing = []
+    environment.monkeypatch.setattr(environment.processor, "clear_session_files",
+                                    lambda: lock_held_while_clearing.append(session_lock.locked()))
+    environment.run()
+    assert lock_held_while_clearing == [True]

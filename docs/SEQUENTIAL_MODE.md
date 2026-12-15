@@ -25,7 +25,9 @@ Everything below describes only what differs.
    - the font cache (`MPLCONFIGDIR`).
    There is no Desktop audit folder. These routes answer 403 with "nothing is stored on this machine":
    `/api/stream/record_snapshot`, `/api/stream/save_batch`, `/api/stream/record/start`, `/api/stream/record/stop`.
-   The processor clears the session folders when it exits and the app removes the whole work directory at exit.
+   The processor clears the session folders when it exits. The app removes the whole work directory only at a normal
+   interpreter exit (Ctrl+C): systemd stops it with SIGTERM, which skips `atexit`, so under the service the work directory
+   stays in RAM until the next session start clears the session folders or the box reboots.
 5. **Raw phase timestamps** are added to every entry of `session["results"]` (and so to `/api/stream/status`):
    `capture_started_at`, `capture_finished_at`, `integrity_started_at`, `integrity_finished_at`, `fitness_finished_at`,
    `algorithm_finished_at` (Unix seconds, null when a phase did not happen) and `rejected_reason`. The box computes no durations.
