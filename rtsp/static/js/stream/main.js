@@ -38,6 +38,9 @@ import {
 } from './probe.js';
 import {
   patchDuration,
+  previewArrowPhotoInterval,
+  saveArrowPhotoInterval,
+  loadArrowPhotoInterval,
   startPolling,
   startRecording,
   stopRecording,
@@ -55,6 +58,7 @@ import { startRecorderStatusPolling } from './recorder_status.js';
 const API = '';
 
 startRecorderStatusPolling();
+loadArrowPhotoInterval();
 
 function syncDuration() {
   const v = parseInt(document.getElementById('durationInput').value);
@@ -200,6 +204,8 @@ window.onProtocolChange = onProtocolChange;
 window.testSensor     = testSensor;
 window.startStream    = startStream;
 window.patchDuration  = patchDuration;
+window.previewArrowPhotoInterval = previewArrowPhotoInterval;
+window.saveArrowPhotoInterval = saveArrowPhotoInterval;
 window.startRecording = startRecording;
 window.stopRecording  = stopRecording;
 window.stopStream     = stopStream;

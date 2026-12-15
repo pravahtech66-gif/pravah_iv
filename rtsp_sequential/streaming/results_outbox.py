@@ -1,23 +1,34 @@
 import datetime
+import hashlib
 import json
 import os
 import pathlib
 import re
 import tempfile
+import threading
+import time
 import uuid
 from typing import Optional
 
 from streaming import config as streaming_config
+from streaming.arrow_photo_interval import load_arrow_photo_interval_minutes
 
 RESULT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
-RESULT_PHOTO_NAME_PATTERN = re.compile(r"[0-9a-f]{32}\.png")
+SLOT_PHOTO_NAME_PATTERN = re.compile(r"([0-9]{1,12})-([0-9]{1,5})\.png")
+RESULT_PHOTO_NAME_PATTERN = re.compile(r"[0-9a-f]{32}\.png|[0-9]{1,12}-[0-9]{1,5}\.png")
+
+_photo_files_lock = threading.Lock()
+
+
+class ResultPhotoChangedError(Exception):
+    pass
 
 
 def queue_result_for_report(
     result: dict, water_surface_elevation: Optional[float], arrow_photo_path: Optional[pathlib.Path] = None
 ) -> str:
     result_id = uuid.uuid4().hex
-    arrow_photo_name = _store_result_photo(result_id, arrow_photo_path) if arrow_photo_path is not None else None
+    arrow_photo_name = _store_result_photo(result["ts"], arrow_photo_path) if arrow_photo_path is not None else None
     measured_at = datetime.datetime.fromtimestamp(result["ts"], datetime.timezone.utc)
     report = {
         "resultId": result_id,
@@ -53,9 +64,12 @@ def queue_result_for_report(
     return result_id
 
 
-def _store_result_photo(result_id: str, source_path: pathlib.Path) -> Optional[str]:
+def _store_result_photo(measured_at_epoch_seconds: float, source_path: pathlib.Path) -> Optional[str]:
     photos_dir = streaming_config.RESULT_PHOTOS_DIR
-    photo_name = f"{result_id}.png"
+    interval_minutes = load_arrow_photo_interval_minutes()
+    interval_seconds = interval_minutes * 60
+    slot_start_epoch_seconds = int(measured_at_epoch_seconds // interval_seconds) * interval_seconds
+    photo_name = f"{slot_start_epoch_seconds}-{interval_minutes}.png"
     try:
         photos_dir.mkdir(parents=True, exist_ok=True)
         file_descriptor, temporary_name = tempfile.mkstemp(dir=photos_dir, suffix=".tmp")
@@ -64,7 +78,8 @@ def _store_result_photo(result_id: str, source_path: pathlib.Path) -> Optional[s
                 temporary_file.write(source_file.read())
                 temporary_file.flush()
                 os.fsync(temporary_file.fileno())
-            os.replace(temporary_name, photos_dir / photo_name)
+            with _photo_files_lock:
+                os.replace(temporary_name, photos_dir / photo_name)
             _sync_directory(photos_dir)
         except BaseException:
             if os.path.exists(temporary_name):
@@ -77,7 +92,13 @@ def _store_result_photo(result_id: str, source_path: pathlib.Path) -> Optional[s
 
 
 def list_result_photos(limit: int) -> list:
-    return [photo_path.name for photo_path in _photos_newest_first()[:limit]]
+    now_epoch_seconds = time.time()
+    ended_names = []
+    for photo_path in _photos_newest_first():
+        slot_end_epoch_seconds = _photo_slot_end_epoch_seconds(photo_path)
+        if slot_end_epoch_seconds is not None and slot_end_epoch_seconds <= now_epoch_seconds:
+            ended_names.append(photo_path.name)
+    return ended_names[:limit]
 
 
 def read_result_photo(photo_name: str) -> Optional[bytes]:
@@ -89,14 +110,47 @@ def read_result_photo(photo_name: str) -> Optional[bytes]:
         return None
 
 
-def discard_result_photo(photo_name: str) -> bool:
+def discard_result_photo(photo_name: str, expected_sha256: Optional[str] = None) -> bool:
     if not RESULT_PHOTO_NAME_PATTERN.fullmatch(photo_name):
         return False
-    try:
-        (streaming_config.RESULT_PHOTOS_DIR / photo_name).unlink()
-    except FileNotFoundError:
-        return False
+    photo_path = streaming_config.RESULT_PHOTOS_DIR / photo_name
+    with _photo_files_lock:
+        if expected_sha256 is not None:
+            try:
+                current_sha256 = hashlib.sha256(photo_path.read_bytes()).hexdigest()
+            except FileNotFoundError:
+                return False
+            if current_sha256 != expected_sha256:
+                raise ResultPhotoChangedError(photo_name)
+        try:
+            photo_path.unlink()
+        except FileNotFoundError:
+            return False
     return True
+
+
+def _photo_slot_start_epoch_seconds(photo_path: pathlib.Path) -> Optional[float]:
+    slot_match = SLOT_PHOTO_NAME_PATTERN.fullmatch(photo_path.name)
+    if slot_match is not None:
+        return float(slot_match.group(1))
+    try:
+        return photo_path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _photo_slot_end_epoch_seconds(photo_path: pathlib.Path) -> Optional[float]:
+    slot_match = SLOT_PHOTO_NAME_PATTERN.fullmatch(photo_path.name)
+    if slot_match is not None:
+        slot_start_epoch_seconds = float(slot_match.group(1))
+        interval_seconds = int(slot_match.group(2)) * 60
+        if slot_start_epoch_seconds > time.time() + interval_seconds:
+            return 0.0
+        return slot_start_epoch_seconds + interval_seconds
+    try:
+        return photo_path.stat().st_mtime
+    except OSError:
+        return None
 
 
 def _photos_newest_first() -> list:
@@ -105,10 +159,11 @@ def _photos_newest_first() -> list:
         return []
     dated_paths = []
     for photo_path in photos_dir.glob("*.png"):
-        try:
-            dated_paths.append((photo_path.stat().st_mtime, photo_path.name, photo_path))
-        except OSError:
+        if not RESULT_PHOTO_NAME_PATTERN.fullmatch(photo_path.name):
             continue
+        slot_start_epoch_seconds = _photo_slot_start_epoch_seconds(photo_path)
+        if slot_start_epoch_seconds is not None:
+            dated_paths.append((slot_start_epoch_seconds, photo_path.name, photo_path))
     return [path for _, _, path in sorted(dated_paths, reverse=True)]
 
 

@@ -14,6 +14,47 @@ export async function patchDuration() {
   } catch {}
 }
 
+function formatArrowPhotoInterval(intervalMinutes) {
+  if (intervalMinutes < 60) return `${intervalMinutes} min`;
+  const hours = intervalMinutes / 60;
+  return `${Number.isInteger(hours) ? hours : hours.toFixed(1)} h`;
+}
+
+export function previewArrowPhotoInterval() {
+  const intervalMinutes = parseInt(document.getElementById('arrowPhotoIntervalSlider').value);
+  document.getElementById('arrowPhotoIntervalLabel').textContent = formatArrowPhotoInterval(intervalMinutes);
+}
+
+function showArrowPhotoInterval(intervalMinutes) {
+  const slider = document.getElementById('arrowPhotoIntervalSlider');
+  const step = parseInt(slider.step);
+  const roundedMinutes = Math.min(Math.max(Math.round(intervalMinutes / step) * step, parseInt(slider.min)), parseInt(slider.max));
+  slider.value = String(roundedMinutes);
+  document.getElementById('arrowPhotoIntervalLabel').textContent = formatArrowPhotoInterval(roundedMinutes);
+}
+
+export async function loadArrowPhotoInterval() {
+  try {
+    const res = await fetch(`${API}/api/arrow-photo/interval`);
+    if (!res.ok) return;
+    const data = await res.json();
+    showArrowPhotoInterval(data.interval_minutes);
+    document.getElementById('arrowPhotoIntervalControl').style.display = 'flex';
+  } catch {}
+}
+
+export async function saveArrowPhotoInterval() {
+  const intervalMinutes = parseInt(document.getElementById('arrowPhotoIntervalSlider').value);
+  try {
+    const res = await fetch(`${API}/api/arrow-photo/interval`, {
+      method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ interval_minutes: intervalMinutes })
+    });
+    if (res.ok) return;
+  } catch {}
+  await loadArrowPhotoInterval();
+}
+
 export function startPolling() {
   if (S.pollTimer) clearInterval(S.pollTimer);
   if (S.tickTimer) clearInterval(S.tickTimer);

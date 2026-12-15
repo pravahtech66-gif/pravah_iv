@@ -142,6 +142,8 @@ X-Image-Height: 1440
 ```
 
 The body is the JPEG. `X-Snapshot-Id` names the full-resolution frame the box keeps (its last 5).
+The box keeps them in RAM, so a box reboot discards every held snapshot: a GCP apply naming one
+then gets 404 (`snapshot_expired`), and the platform must take a new snapshot.
 `X-Source-*` is that frame's size and `X-Image-*` the size of the picture sent. A click at (x, y) on
 the sent picture is at (x, y) × `X-Source-Width` / `X-Image-Width` on the stored frame.
 
@@ -285,9 +287,11 @@ The box takes up to 4 seconds to check the new address, so the platform should w
 Send this message after a camera swap even if the address and password stay the same.
 
 The box keeps its GCPs and tries them on the new camera. If they do not fit (the view moved, the resolution
-differs, or the measurement fails or times out), it reports `camera_moved` results until new GCPs are applied.
-`fitnessReasons` says which; after a failed or timed out measurement, `fitnessScore` and `fitnessStatus` are
-`null`. If GCPs applied just before the change had not yet measured a clip, a failure reports `gcp_rejected`
+differs), it reports `camera_moved` results until new GCPs are applied. If the measurement fails or times out
+instead, it reports `camera_replaced_unproven` results until a clip measures successfully: the cause may be night
+or fog and not the GCPs. On `camera_replaced_unproven` the platform should show "camera replaced, waiting for a
+usable clip" and should NOT ask for new GCPs. `fitnessReasons` says which; after a failed or timed out
+measurement, `fitnessScore` and `fitnessStatus` are `null`. If GCPs applied just before the change had not yet measured a clip, a failure reports `gcp_rejected`
 first, as described under Results. A similar view with a different lens can pass these checks, so after a camera change the platform should ask the user to
 confirm the GCPs on a new snapshot.
 
@@ -306,7 +310,8 @@ Topic: `pravah/boxes/{boxId}/restart/request`
 ```
 
 Unlike other requests, `sentAt` is required, with a time zone: the box ignores a restart without it, or
-one more than 15 seconds before or after the box's own time, without replying.
+one more than 15 seconds before the box's own time, without replying. A `sentAt` more than 15 seconds
+after the box's own time is answered with 425 (below).
 
 ### Reply: box → platform
 
@@ -320,9 +325,29 @@ Topic: `pravah/boxes/{boxId}/restart/reply`
 |---|---|
 | 200 | The box is about to reboot. |
 | 503 | The box is not permitted to reboot itself and stays up (`reboot_not_permitted`). |
+| 429 | The box booted less than 30 minutes ago (`restart_too_soon`). The box stays up; ask again later. |
+| 409 | The system package manager is running (`package_upgrade_running`). The box stays up; ask again later. |
+| 425 | The request's `sentAt` is more than 15 seconds ahead of the box's clock, so the box clock is behind (`clock_skew`). The reply also carries `clockSkewSeconds`, the whole seconds `sentAt` is ahead. The box stays up. |
+
+The box checks in this order: permission (503), then uptime (429), then package manager (409). The first
+refusal that applies is the one sent. The 425 comes before all of them, from the `sentAt` check, and
+nothing else is checked after it.
+
+Only a box clock that is behind is reported. A request whose `sentAt` is more than 15 seconds in the box's
+past still gets no reply: it could be an old request replayed, or a box clock that is ahead, and the box
+cannot tell which. The platform treats a missing reply together with an unchanged `bootId` as failed.
+
+The 30-minute rule keeps a box that is already restarting, or whose restart did not fix it, from being
+rebooted again in a loop. Only a 200 is followed by a reboot.
 
 A 200 is sent before the reboot, so it does not prove the box came back. The platform confirms that by
-pinging until a reply's `bootId` differs from the one it had before.
+pinging until a reply's `bootId` differs from the one it had before, within a few minutes of the 200. A
+`bootId` that has not changed by then means the restart failed; the platform treats it as failed and does
+not send the request again by itself.
+
+The platform must not retry a restart request on its own, whether no reply came or the reply was lost:
+every fresh request the box receives reboots it again. A restart is confirmed only by a changed `bootId`
+in a later ping reply, never by sending the request again.
 
 ## Results
 
@@ -347,20 +372,38 @@ Topic: `pravah/boxes/{boxId}/results/report`
   "fitnessStatus": "ok",
   "fitnessReasons": [],
   "waterSurfaceElevation": 1.234,
-  "arrowPhotoKey": "pravah-test-box-01/a2f0c3b4d5e64718a9b0c1d2e3f40516.png"
+  "arrowPhotoKey": "arrow-photos/pravah-test-box-01/1796644800-360.png"
 }
 ```
 
-- `arrowPhotoKey` is present only for a measured clip (`status` `ok`) on a box whose photo store is set up.
-  It is the key of the clip's velocity-vector picture in the photo store: the box uploads the PNG with an HTTP `PUT`
-  to `<photo store address>/<boxId>/<resultId>.png`, separately from the report and at its own pace. **The picture can
-  arrive after the report, or never** (the box keeps at most 500 waiting pictures and drops the oldest), so the platform
-  must treat a missing object as "not there yet" and never as an error.
+- `arrowPhotoKey` is present only for a measured clip (`status` `ok`) that has a velocity-vector picture, on a box
+  whose photo store is set up. It is the full object path of that picture as stored, to be used as it is. The picture
+  belongs to the **interval**, not to the result: the box keeps one picture per interval slot, named
+  `<slotStartEpochSeconds>-<intervalMinutes>.png`, and every result measured in that slot reports the same key. The
+  box uploads the PNG with an HTTP `PUT` to `<photo store address>/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`,
+  and the key is built as `<folder>/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`, where `<folder>` is the
+  path of the photo store address with its leading and trailing slashes removed. Example: store address
+  `https://store/arrow-photos/`, box `box-12`, a 6 h interval (360 minutes) whose slot starts at epoch second
+  `1796644800` gives `arrow-photos/box-12/1796644800-360.png`. If the address has no path the key is
+  `<boxId>/<name>.png`. The platform finds the object at the root of the store's host with this key. A platform that
+  needs to build the key itself must use the same slot: `slotStartEpochSeconds = floor(measuredAt / (intervalMinutes * 60))
+  * intervalMinutes * 60`, with `measuredAt` as epoch seconds.
+- **The picture is uploaded once its interval has ended.** The default interval is 6 hours, set on the box, never
+  below 30 minutes. Slots start at the epoch (`slotStartEpochSeconds` is a multiple of the interval in seconds), so
+  they line up with UTC midnight only when the interval divides 1440 minutes (6 hours: 00:00, 06:00, 12:00, 18:00 UTC).
+  A result in the still-open interval already reports the key, but the object exists only after the interval closes
+  (and after the upload, which can take longer if the store or the network is down), so the platform should show the
+  photo only after the interval has closed and must treat a missing object as "not there yet", never as an error.
+  A later clip of an already-ended slot can replace the picture; it is uploaded again, under the same key. The box keeps
+  at most 500 waiting pictures and drops the oldest. Changing the interval on the box does not rename or merge existing
+  pictures: each name carries its own interval, so results already reported keep a key that is still right.
 - `resultId` is unique per result and never reused. The platform keeps it and ignores a second
   report with the same one.
 - `status` is `ok` for a measurement, or `camera_moved` when the clip was judged unfit and the
   algorithm was skipped; the speeds are then `null` and the station needs its GCPs entered again.
-  After a camera replace it is also sent when the algorithm failed or timed out on the new camera.
+  After a camera replace, a clip where the algorithm failed or timed out on the new camera is reported as
+  `camera_replaced_unproven` instead: the speeds are `null`, `fitnessReasons` holds the failure text, and the
+  platform should show "camera replaced, waiting for a usable clip" and not ask for new GCPs.
   `gcp_rejected` means the GCPs applied most recently made the algorithm fail on a clip, so the box
   went back to the previous GCPs and reference picture; `fitnessReasons` holds the failure text,
   the speeds are `null`, and `waterSurfaceElevation` is the previous set's. The platform should tell

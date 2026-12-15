@@ -168,6 +168,7 @@ def test_the_overlay_picture_of_a_measured_clip_is_kept_for_upload_while_the_out
 
     report = results_outbox.list_unreported_results(1)[0]
     assert results_outbox.read_result_photo(report["arrowPhotoName"]) == b"overlay-png"
+    environment.monkeypatch.setattr(results_outbox.time, "time", lambda: 4102444800.0)
     assert results_outbox.list_result_photos(10) == [report["arrowPhotoName"]]
     assert list(environment.output_dir.iterdir()) == []
 
@@ -277,7 +278,7 @@ def test_a_measurement_that_works_on_a_replaced_camera_settles_it(processor_envi
     assert not marker_path.exists()
 
 
-def test_a_measurement_that_fails_on_a_replaced_camera_asks_for_new_gcps(processor_environment, tmp_path):
+def test_a_measurement_that_fails_on_a_replaced_camera_reports_it_as_unproven(processor_environment, tmp_path):
     import streaming.results_outbox as results_outbox
     environment = processor_environment
     marker_path = _replaced_camera_marker(environment, tmp_path)
@@ -289,8 +290,25 @@ def test_a_measurement_that_fails_on_a_replaced_camera_asks_for_new_gcps(process
     environment.run()
 
     report = results_outbox.list_unreported_results(1)[0]
+    assert report["status"] == "camera_replaced_unproven"
+    assert "the measurement failed on the replaced camera: bad geometry" in report["fitnessReasons"][0]
+    assert marker_path.exists()
+
+
+def test_a_moved_view_on_a_replaced_camera_is_still_reported_as_camera_moved(processor_environment, tmp_path):
+    import streaming.results_outbox as results_outbox
+    environment = processor_environment
+    marker_path = _replaced_camera_marker(environment, tmp_path)
+    environment.monkeypatch.setattr(
+        environment.processor, "assess_clip_fitness",
+        lambda path, config, reference: FitnessVerdict(score=10.0, status="invalid",
+                                                       reasons=["camera has moved by 12.0 px"]))
+
+    environment.run()
+
+    report = results_outbox.list_unreported_results(1)[0]
     assert report["status"] == "camera_moved"
-    assert "did not work with the replaced camera: bad geometry" in report["fitnessReasons"][0]
+    assert "camera has moved" in report["fitnessReasons"][0]
     assert marker_path.exists()
 
 
@@ -303,6 +321,7 @@ def test_a_replacement_while_a_clip_is_measured_stays_unsettled(processor_enviro
         marker_path.write_bytes(b"")
         with session_lock:
             session["rtsp_url"] = "rtsp://replacement"
+            session["_camera_replacement_count"] += 1
         return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
 
     environment.monkeypatch.setattr(environment.processor, "run_pipeline",
@@ -316,14 +335,15 @@ def test_a_clip_from_the_old_camera_does_not_settle_the_replaced_one(processor_e
     environment = processor_environment
     marker_path = _replaced_camera_marker(environment, tmp_path)
     with session_lock:
-        session["_clip_camera_addresses"][0] = "rtsp://camera/old"
+        session["_camera_replacement_count"] = 1
+        session["_clip_camera_replacement_counts"][0] = 0
 
     environment.run()
 
     assert marker_path.exists()
 
 
-def test_a_measurement_that_times_out_on_a_replaced_camera_asks_for_new_gcps(processor_environment, tmp_path):
+def test_a_measurement_that_times_out_on_a_replaced_camera_reports_it_as_unproven(processor_environment, tmp_path):
     import streaming.results_outbox as results_outbox
     environment = processor_environment
     _replaced_camera_marker(environment, tmp_path)
@@ -346,5 +366,81 @@ def test_a_measurement_that_times_out_on_a_replaced_camera_asks_for_new_gcps(pro
     environment.run()
 
     report = results_outbox.list_unreported_results(1)[0]
-    assert report["status"] == "camera_moved"
+    assert report["status"] == "camera_replaced_unproven"
     assert "pipeline timed out" in report["fitnessReasons"][0]
+
+
+def test_a_replacement_with_the_same_address_while_a_clip_is_measured_does_not_settle_it(
+        processor_environment, tmp_path):
+    from streaming import camera_address
+    environment = processor_environment
+    marker_path = tmp_path / "replaced_camera_unproven"
+    environment.monkeypatch.setattr(streaming_config, "REPLACED_CAMERA_MARKER_PATH", marker_path)
+
+    def pipeline_during_which_the_same_address_is_sent_again(config, video_path, job_state, job_id, out):
+        camera_address.replace_camera_address("rtsp://camera/test")
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline",
+                                    pipeline_during_which_the_same_address_is_sent_again)
+    environment.run()
+
+    assert marker_path.exists()
+
+
+def test_a_failure_of_a_clip_from_before_a_same_address_replacement_is_not_blamed_on_the_new_camera(
+        processor_environment, tmp_path):
+    import streaming.results_outbox as results_outbox
+    from streaming import camera_address
+    environment = processor_environment
+    marker_path = tmp_path / "replaced_camera_unproven"
+    environment.monkeypatch.setattr(streaming_config, "REPLACED_CAMERA_MARKER_PATH", marker_path)
+
+    def pipeline_that_fails_after_the_same_address_is_sent_again(config, video_path, job_state, job_id, out):
+        camera_address.replace_camera_address("rtsp://camera/test")
+        raise RuntimeError("bad geometry")
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline",
+                                    pipeline_that_fails_after_the_same_address_is_sent_again)
+    environment.run()
+
+    assert results_outbox.list_unreported_results(1) == []
+    assert marker_path.exists()
+
+
+def test_a_clip_recorded_after_a_same_address_replacement_settles_it(processor_environment, tmp_path):
+    from streaming import camera_address
+    environment = processor_environment
+    marker_path = tmp_path / "replaced_camera_unproven"
+    environment.monkeypatch.setattr(streaming_config, "REPLACED_CAMERA_MARKER_PATH", marker_path)
+    camera_address.replace_camera_address("rtsp://camera/test")
+    with session_lock:
+        session["_clip_camera_replacement_counts"][0] = session["_camera_replacement_count"]
+    assert marker_path.exists()
+
+    environment.run()
+
+    assert not marker_path.exists()
+
+
+def test_session_results_keep_only_the_most_recent_ones(processor_environment):
+    processor = processor_environment.processor
+    with session_lock:
+        session["results"] = [{"batch": batch} for batch in range(processor.SESSION_RESULTS_MAX_COUNT)]
+
+    processor._record_session_result({"batch": processor.SESSION_RESULTS_MAX_COUNT}, processor_environment.stop_event)
+
+    with session_lock:
+        batches = [result["batch"] for result in session["results"]]
+    assert len(batches) == processor.SESSION_RESULTS_MAX_COUNT
+    assert batches[0] == 1
+    assert batches[-1] == processor.SESSION_RESULTS_MAX_COUNT
+
+
+def test_session_files_are_cleared_under_the_session_lock(processor_environment):
+    environment = processor_environment
+    lock_held_while_clearing = []
+    environment.monkeypatch.setattr(environment.processor, "clear_session_files",
+                                    lambda: lock_held_while_clearing.append(session_lock.locked()))
+    environment.run()
+    assert lock_held_while_clearing == [True]

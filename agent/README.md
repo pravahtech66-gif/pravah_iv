@@ -21,7 +21,7 @@ in 22.04 does not read `.rules` files.
 | `PRAVAH_IOT_ENDPOINT` | The AWS IoT Core data endpoint. |
 | `PRAVAH_IOT_CERTIFICATE_PATH` | Path to the box's X.509 certificate. |
 | `PRAVAH_IOT_PRIVATE_KEY_PATH` | Path to the certificate's private key. |
-| `PRAVAH_PHOTO_UPLOAD_BASE_URL` | Optional. Where the agent uploads each measured clip's velocity-vector picture, e.g. `https://bucket.s3.ap-south-1.amazonaws.com/arrow-photos`; the picture goes to `<address>/<box id>/<result id>.png`. Without it pictures are not uploaded and reports carry no `arrowPhotoKey`. The value in `deploy/agent.env.example` is a placeholder. |
+| `PRAVAH_PHOTO_UPLOAD_BASE_URL` | Optional. Where the agent uploads each measured clip's velocity-vector picture, e.g. `https://bucket.s3.ap-south-1.amazonaws.com/arrow-photos`; the picture of each interval goes to `<address>/<box id>/<slot start epoch seconds>-<interval minutes>.png`. Without it pictures are not uploaded and reports carry no `arrowPhotoKey`. Blank in `deploy/agent.env.example`. |
 | `PRAVAH_PLATFORM_BASE_URL` | Optional. The platform's web address, e.g. `https://platform.example.com`. Where the agent uploads snapshots. Without it, snapshot requests are not answered. |
 
 The first four are required. If one is blank the agent refuses to start and names the variable.
