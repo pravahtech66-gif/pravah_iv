@@ -219,12 +219,31 @@ def test_the_outbox_lists_newest_first_when_asked(client, clean_state):
     assert batches == [2, 1, 0]
 
 
+def test_a_photo_discard_with_the_content_hash_is_refused_with_409_when_the_photo_was_replaced(client, clean_state, tmp_path):
+    import hashlib
+    source = tmp_path / "overlay.png"
+    source.write_bytes(b"first")
+    result = {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}
+    results_outbox.queue_result_for_report(result, 1.0, source)
+    photo_name = results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
+    sha256_of_what_was_read = hashlib.sha256(client.get(f"/api/results/photos/{photo_name}").data).hexdigest()
+    source.write_bytes(b"late")
+    results_outbox.queue_result_for_report(result, 1.0, source)
+
+    response = client.delete(f"/api/results/photos/{photo_name}?sha256={sha256_of_what_was_read}")
+
+    assert response.status_code == 409
+    assert client.get(f"/api/results/photos/{photo_name}").data == b"late"
+    sha256_of_late = hashlib.sha256(b"late").hexdigest()
+    assert client.delete(f"/api/results/photos/{photo_name}?sha256={sha256_of_late}").status_code == 200
+
+
 def test_a_queued_photo_can_be_listed_read_and_discarded(client, clean_state, tmp_path):
     source = tmp_path / "overlay.png"
     source.write_bytes(b"png-bytes")
-    result_id = results_outbox.queue_result_for_report(
+    results_outbox.queue_result_for_report(
         {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}, 1.0, source)
-    photo_name = f"{result_id}.png"
+    photo_name = results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
 
     assert client.get("/api/results/photos").get_json() == {"photos": [photo_name]}
     response = client.get(f"/api/results/photos/{photo_name}")
@@ -298,3 +317,22 @@ def test_a_snapshot_with_no_known_camera_is_refused_without_grabbing(client, cle
 
     assert response.status_code == 503
     assert grabbed_addresses == []
+
+
+def test_the_arrow_photo_interval_reads_six_hours_until_it_is_set(client, clean_state):
+    assert client.get("/api/arrow-photo/interval").get_json() == {"interval_minutes": 360}
+
+
+def test_an_arrow_photo_interval_of_thirty_minutes_or_more_is_saved(client, clean_state):
+    response = client.put("/api/arrow-photo/interval", json={"interval_minutes": 30})
+
+    assert response.status_code == 200
+    assert client.get("/api/arrow-photo/interval").get_json() == {"interval_minutes": 30}
+
+
+@pytest.mark.parametrize("body", [{"interval_minutes": 29}, {"interval_minutes": "60"}, {"interval_minutes": True}, {}, []])
+def test_an_arrow_photo_interval_below_thirty_minutes_or_malformed_is_refused(client, clean_state, body):
+    response = client.put("/api/arrow-photo/interval", json=body)
+
+    assert response.status_code == 400
+    assert client.get("/api/arrow-photo/interval").get_json() == {"interval_minutes": 360}
