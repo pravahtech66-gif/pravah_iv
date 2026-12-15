@@ -26,6 +26,10 @@ class LocalAppError(Exception):
     pass
 
 
+class ResultPhotoChangedError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class GcpApplyOutcome:
     status: int
@@ -140,8 +144,10 @@ class LocalAppClient:
             raise LocalAppError(f"the local app answered {response.status} to the photo read")
         return photo_bytes
 
-    def discard_result_photo(self, photo_name: str) -> None:
-        status, _ = self._call_json("DELETE", f"{RESULT_PHOTOS_PATH}/{photo_name}")
+    def discard_result_photo(self, photo_name: str, photo_sha256: str) -> None:
+        status, _ = self._call_json("DELETE", f"{RESULT_PHOTOS_PATH}/{photo_name}?sha256={photo_sha256}")
+        if status == 409:
+            raise ResultPhotoChangedError(photo_name)
         if status not in (200, 404):
             raise LocalAppError(f"the local app answered {status} to the photo discard")
 

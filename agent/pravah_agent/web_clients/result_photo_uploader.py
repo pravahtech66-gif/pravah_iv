@@ -1,11 +1,15 @@
 import http.client
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 PHOTO_UPLOAD_TIMEOUT_SECONDS = 30
 
 
 class ResultPhotoUploadError(Exception):
     pass
+
+
+def photo_store_folder(base_url: str) -> str:
+    return unquote(urlsplit(base_url).path).strip("/")
 
 
 class ResultPhotoUploader:

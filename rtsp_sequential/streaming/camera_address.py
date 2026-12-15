@@ -50,18 +50,30 @@ def replace_camera_address(rtsp_url: str) -> None:
             pipeline_config = state.get("pipeline_config") or {}
             gcp_candidate = state.get("gcp_candidate")
             running = state.get("running", False)
+        marker_path = streaming_config.REPLACED_CAMERA_MARKER_PATH
+        marker_was_written = bool(pipeline_config) and not marker_path.exists()
         if pipeline_config:
-            write_file_durably(streaming_config.REPLACED_CAMERA_MARKER_PATH, b"")
-        save_station_state(rtsp_url, batch_duration_s, pipeline_config, running=running, gcp_candidate=gcp_candidate)
-        if session["status"] == "running":
-            session["rtsp_url"] = rtsp_url
+            write_file_durably(marker_path, b"")
+        try:
+            save_station_state(rtsp_url, batch_duration_s, pipeline_config, running=running, gcp_candidate=gcp_candidate)
+        except Exception:
+            if marker_was_written:
+                marker_path.unlink(missing_ok=True)
+            raise
+        session["rtsp_url"] = rtsp_url
+        session["_camera_replacement_count"] += 1
 
 
 def replaced_camera_is_unproven() -> bool:
     return streaming_config.REPLACED_CAMERA_MARKER_PATH.exists()
 
 
-def mark_camera_proven(measured_camera_address: str) -> None:
+def clip_is_from_current_camera(clip_camera_replacement_count: int) -> bool:
     with session_lock:
-        if session["rtsp_url"] == measured_camera_address:
+        return session["_camera_replacement_count"] == clip_camera_replacement_count
+
+
+def mark_camera_proven(clip_camera_replacement_count: int) -> None:
+    with session_lock:
+        if session["_camera_replacement_count"] == clip_camera_replacement_count:
             streaming_config.REPLACED_CAMERA_MARKER_PATH.unlink(missing_ok=True)
