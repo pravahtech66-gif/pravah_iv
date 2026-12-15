@@ -219,6 +219,54 @@ def test_wifi_that_stays_on_is_turned_off_again():
     assert wifi.calls == ["on", "off", "off"]
 
 
+def test_wifi_that_keeps_staying_on_is_retried_once_a_minute():
+    wifi = RecordingWifi()
+    clock = Clock()
+    controller = OnsiteViewController(wifi, ViewWindow(), listen_address=("127.0.0.1", 0), seconds_now=clock)
+    wifi.turn_wifi_off = lambda: wifi.calls.append("off") and False
+
+    controller.start_viewing()
+    controller.stop_viewing()
+    for _ in range(60):
+        clock.seconds += 1
+        controller.stop_viewing_if_window_closed()
+    assert wifi.calls == ["on", "off", "off"]
+    clock.seconds += 1
+    controller.stop_viewing_if_window_closed()
+
+    assert wifi.calls == ["on", "off", "off", "off"]
+
+
+def test_stopping_the_service_turns_off_wifi_that_stayed_on():
+    wifi = RecordingWifi()
+    clock = Clock()
+    controller = OnsiteViewController(wifi, ViewWindow(), listen_address=("127.0.0.1", 0), seconds_now=clock)
+    wifi.turn_wifi_off = lambda: wifi.calls.append("off") and False
+
+    controller.start_viewing()
+    controller.stop_viewing()
+    controller.stop_viewing_if_window_closed()
+    clock.seconds += 1
+    controller.stop_viewing_if_window_closed()
+    assert wifi.calls == ["on", "off", "off"]
+    stop_event = threading.Event()
+    stop_event.set()
+    controller.watch_power_button_until(stop_event, [])
+
+    assert wifi.calls == ["on", "off", "off", "off"]
+
+
+def test_stopping_the_service_leaves_wifi_alone_when_it_is_already_off():
+    wifi = RecordingWifi()
+    controller = OnsiteViewController(wifi, ViewWindow(), listen_address=("127.0.0.1", 0))
+    stop_event = threading.Event()
+    stop_event.set()
+
+    controller.watch_power_button_until(stop_event, [])
+
+    assert wifi.calls == []
+
+
 def test_a_phone_that_stops_reading_is_given_up_on():
     assert PageRequestHandler.timeout == 10
 

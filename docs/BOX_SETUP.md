@@ -113,6 +113,15 @@ Wi-Fi it has joined. **The Wi-Fi name and password are what differ:** name the b
       `handle-power-key` holder.
 - [ ] Check that `acpid` is not installed (`dpkg -l acpid`); it could shut the box down on a button press.
 - [ ] Install `nftables`.
+- [ ] Keep `ufw` and `nftables.service` disabled. `ufw` drops what arrives on `wlo1` by default, which would
+      block the phone's DHCP, DNS and port 80. `nftables.service` starts with `flush ruleset`, which removes
+      this firewall's table, and with it the drop of all forwarding, until `pravah-onsite-view` restarts.
+      Both must answer `disabled` (or not be found):
+
+```bash
+systemctl is-enabled ufw nftables
+```
+
 - [ ] Keep the Wi-Fi interface (`wlo1`) for this only. The firewall drops everything else arriving on it, so
       the box cannot use it to join another network.
 - [ ] Create the box's Wi-Fi network with this box's number and its own password of at least 8
@@ -133,12 +142,16 @@ sudo install -m 644 deploy/pravah-onsite-view.nft /etc/pravah/onsite-view.nft &&
 ```
 
 ```bash
-sudo systemctl restart systemd-logind && sudo systemctl daemon-reload && sudo systemctl enable pravah-onsite-view && sudo systemctl restart pravah-onsite-view
+sudo systemctl kill -s HUP systemd-logind && sudo systemctl daemon-reload && sudo systemctl enable pravah-onsite-view && sudo systemctl restart pravah-onsite-view
 ```
+
+  The `HUP` makes `systemd-logind` reread `logind.conf.d` (systemd 255 and later). Do not restart
+  `systemd-logind` instead: a restart can end the desktop sessions.
 
 - [ ] Label the cabinet with this box's network name and password, `http://pravah.lan/camera/calibrate`
       (and `http://10.42.0.1/camera/calibrate` in case the name does not open), and "tap the power button,
-      don't hold it", and "3 quick taps to shut down".
+      don't hold it", and "Wi-Fi takes up to 30 seconds to appear. Do not tap again while you wait.", and
+      "3 quick taps to shut down".
 - [ ] Check that the box may shut itself down. As `pravah`, the answer must be `s "yes"`:
 
 ```bash
@@ -180,7 +193,7 @@ through the platform's camera replace message (the platform side is not built ye
 
 | To do this | Do this |
 |---|---|
-| Turn the camera Wi-Fi on | Tap the power button once |
+| Turn the camera Wi-Fi on | Tap the power button once. Wi-Fi takes up to 30 seconds to appear. Do not tap again while you wait. |
 | See the camera | Join `pravah_<box number>`, open `http://pravah.lan/camera/calibrate` |
 | Finish and turn the Wi-Fi off | Tap **Done** on the page |
 | Shut the box down | Tap the power button three times quickly |
@@ -197,7 +210,7 @@ turns off by itself after 10 minutes without the page being open, or 30 minutes 
 Needs only a phone. No platform access or internet.
 
 1. Turn the box's Wi-Fi on:
-   - **Button reachable:** tap the box's power button once. Do not hold it; holding cuts the power.
+   - **Button reachable:** tap the box's power button once. Do not hold it; holding cuts the power. Wi-Fi takes up to 30 seconds to appear. Do not tap again while you wait.
    - **Button not reachable:** switch the box's mains power off, wait 10 seconds, and switch it on. The Wi-Fi
      comes on by itself within about 2 minutes. This works only if the BIOS setting "power on when mains
      returns" is on; without it the box stays off.

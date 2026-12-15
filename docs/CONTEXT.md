@@ -1449,6 +1449,12 @@ A person at the station, with no platform access, aims the camera from a phone.
 - **Nothing may stall for good.** A phone that stops reading is dropped after 10 s
   (`PageRequestHandler.timeout`), a camera that sends nothing after 10 s (`LIVE_VIEW_LONGEST_SILENCE_S`),
   `nmcli` gives up before the command is killed (`--wait 20`), and a Wi-Fi that would not turn off is retried.
+- **A Wi-Fi that keeps refusing to turn off is retried at most once a minute** (`WIFI_OFF_RETRY_SECONDS` in
+  `OnsiteViewController.stop_viewing_if_window_closed`). The first retry comes on the next loop; after that,
+  each `nmcli` call can take up to 30 s and logs an error, so retrying on every 1 s loop would keep the
+  button loop busy and fill the log. A success clears the wait.
+- **Stopping the service still tries to turn off a Wi-Fi left on** (`OnsiteViewController.stop_viewing`),
+  even when no page is being served, so a restart or stop does not leave the network up once more.
 - **The page asks whether its picture is still arriving**, because a phone browser can keep showing the last
   frame of a stream that ended, and someone would aim the camera by it.
 - **The firewall** (`deploy/pravah-onsite-view.nft`) lets a phone reach only the page, DHCP and DNS. The box
@@ -1456,4 +1462,10 @@ A person at the station, with no platform access, aims the camera from a phone.
   on by `dnsmasq`), and
   the forwarding that shared mode switches on does not turn the box into a router. It is loaded before the
   service starts, so without `nftables` the Wi-Fi never comes on.
-- **The polkit rule** lets every process of `pravah` turn network connections on and off, not only this one.
+- **The polkit rule** (`deploy/pravah-onsite-view.rules`) is granted to the user `pravah`, not to this
+  service. Every process running as `pravah` may power the box off (`login1.power-off` and
+  `power-off-multiple-sessions`) and turn any network connection on and off and share Wi-Fi
+  (`NetworkManager.network-control` and `wifi.share.protected`). That includes `pravah-agent`, which acts on
+  remote MQTT commands, and `pravah-app`. No code in `agent/` or the app powers the box off or changes a
+  network connection today; a change that adds such code there would get these permissions without any
+  further setup.

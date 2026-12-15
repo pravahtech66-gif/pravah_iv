@@ -17,6 +17,7 @@ BUTTON_WAIT_SECONDS = 1.0
 EVENTS_PER_READ = 64
 POWER_UP_WIFI_ATTEMPTS = 6
 POWER_UP_WIFI_RETRY_SECONDS = 10
+WIFI_OFF_RETRY_SECONDS = 60
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class OnsiteViewController:
         create_page_server: Callable = PageServer,
         listen_address: tuple = WIFI_LISTEN_ADDRESS,
         turn_box_off: Callable[[], bool] = shut_down_box,
+        seconds_now: Callable[[], float] = time.monotonic,
     ):
         self._wifi_switch = wifi_switch
         self._view_window = view_window
@@ -40,6 +42,8 @@ class OnsiteViewController:
         self._press_counter = PressCounter()
         self._power_up_attempts_left = 0
         self._next_power_up_attempt_at_seconds = 0.0
+        self._seconds_now = seconds_now
+        self._next_wifi_off_retry_at_seconds = 0.0
 
     def request_viewing_after_power_up(self) -> None:
         self._power_up_attempts_left = POWER_UP_WIFI_ATTEMPTS
@@ -79,17 +83,19 @@ class OnsiteViewController:
 
     def stop_viewing(self) -> None:
         self._view_window.close_window()
-        if self._page_server is None:
+        if self._page_server is not None:
+            self._page_server.shutdown()
+            self._page_server.server_close()
+            self._page_server = None
+        elif not self._wifi_is_left_on:
             return
-        self._page_server.shutdown()
-        self._page_server.server_close()
-        self._page_server = None
         self.turn_wifi_off_or_remember()
 
     def stop_viewing_if_window_closed(self) -> None:
         if self._page_server is not None and not self._view_window.window_is_open():
             self.stop_viewing()
-        elif self._wifi_is_left_on:
+        elif self._wifi_is_left_on and self._seconds_now() >= self._next_wifi_off_retry_at_seconds:
+            self._next_wifi_off_retry_at_seconds = self._seconds_now() + WIFI_OFF_RETRY_SECONDS
             self.turn_wifi_off_or_remember()
 
     def turn_wifi_off_or_remember(self) -> None:
@@ -97,6 +103,7 @@ class OnsiteViewController:
         if self._wifi_is_left_on:
             log.error("The on-site Wi-Fi could not be turned off; trying again")
         else:
+            self._next_wifi_off_retry_at_seconds = 0.0
             log.info("On-site Wi-Fi is off")
 
     def answer_power_button_presses(self, press_times_seconds: list) -> None:
