@@ -9,6 +9,7 @@ import pyorc
 
 from modbus_publisher import print_modbus_registers
 
+from .errors import GcpGeometryError
 from .job_log import _log
 from .defaults import (
     PIV_CORR_MIN,
@@ -176,11 +177,11 @@ def run_pipeline(config: dict, video_path: str, job_state: dict, job_id: str, ou
     dst_dims = len(dst_pts[0]) if len(dst_pts) > 0 else 0
 
     if n_pairs != len(dst_pts):
-        raise RuntimeError(f"GCP src/dst length mismatch ({n_pairs} vs {len(dst_pts)}).")
+        raise GcpGeometryError(f"GCP src/dst length mismatch ({n_pairs} vs {len(dst_pts)}).")
     if n_pairs < 4:
-        raise RuntimeError("At least 4 GCP pairs are required.")
+        raise GcpGeometryError("At least 4 GCP pairs are required.")
     if dst_dims not in (2, 3):
-        raise RuntimeError(f"GCP destination points must be 2D or 3D; found {dst_dims}D.")
+        raise GcpGeometryError(f"GCP destination points must be 2D or 3D; found {dst_dims}D.")
 
     if dst_dims == 3 and n_pairs >= 6:
         gcp_mode = "3D"
@@ -241,16 +242,16 @@ def run_pipeline(config: dict, video_path: str, job_state: dict, job_id: str, ou
         with _seeded_numpy_rng(INTRINSICS_RNG_SEED):
             cam_config = pyorc.CameraConfig(**cam_kwargs)
     except Exception as e:
-        raise RuntimeError(f"ERROR building CameraConfig: {e}")
+        raise GcpGeometryError(f"ERROR building CameraConfig: {e}")
     try:
         cam_config.set_lens_position(*config["lens_position"])
     except Exception as e:
-        raise RuntimeError(f"ERROR setting lens position: {e}")
+        raise GcpGeometryError(f"ERROR setting lens position: {e}")
     try:
         aoi_corners = normalize_aoi_corners(config["aoi_corners"])
         cam_config.set_bbox_from_corners(aoi_corners)
     except Exception as e:
-        raise RuntimeError(f"ERROR setting AOI corners: {e}")
+        raise GcpGeometryError(f"ERROR setting AOI corners: {e}")
 
     _log(job_state, "CameraConfig built OK.")
     _log(job_state, "  --- Camera model diagnostics ---")
@@ -393,7 +394,7 @@ def run_pipeline(config: dict, video_path: str, job_state: dict, job_id: str, ou
         _log(job_state, f"  x coords range : {x_vals.min():.3f} -> {x_vals.max():.3f} m")
         _log(job_state, f"  y coords range : {y_vals.min():.3f} -> {y_vals.max():.3f} m")
     except Exception as e:
-        raise RuntimeError(f"ERROR in frames.project(): {e}")
+        raise GcpGeometryError(f"ERROR in frames.project(): {e}")
 
     if job_state.get("cancel"):
         raise RuntimeError("Job cancelled")
