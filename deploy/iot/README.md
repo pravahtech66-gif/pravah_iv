@@ -103,6 +103,9 @@ curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/b
    `PRAVAH_CAMERA_ADDRESS` in `/etc/pravah/app.env` (readable by root only: it holds the camera password).
 3. Install the restart permission rule, once per box. Without it the box answers restart requests with 503:
    `sudo install -m 644 deploy/pravah-agent-reboot.rules /etc/polkit-1/rules.d/50-pravah-agent-reboot.rules`
+   A box that booted less than 30 minutes ago refuses restart requests with 429 `restart_too_soon`, and
+   one with `apt`, `dpkg` or unattended-upgrades running refuses with 409 `package_upgrade_running`, so
+   after installing or rebooting a box leave it 30 minutes before testing a restart.
 4. Deploy the agent and restart `pravah-agent`. When the box app or `pravah-app.service` changed, deploy those
    too, run `systemctl daemon-reload` and restart `pravah-app`.
 5. In the IoT Core **MQTT test client**, subscribe to `pravah/boxes/<thing name>/#` and confirm the

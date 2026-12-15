@@ -11,6 +11,7 @@ REBOOT_PERMITTED_ANSWER = 's "yes"'
 REBOOT_COMMAND = ["systemctl", "--no-ask-password", "reboot"]
 SYSTEM_COMMAND_TIMEOUT_SECONDS = 10
 BOOT_ID_PATH = pathlib.Path("/proc/sys/kernel/random/boot_id")
+UPTIME_PATH = pathlib.Path("/proc/uptime")
 
 log = logging.getLogger(__name__)
 
@@ -46,3 +47,10 @@ def read_box_boot_id(boot_id_path: pathlib.Path = BOOT_ID_PATH) -> Optional[str]
     except (OSError, ValueError):
         return None
     return boot_id or None
+
+
+def read_box_uptime_seconds(uptime_path: pathlib.Path = UPTIME_PATH) -> Optional[float]:
+    try:
+        return float(uptime_path.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None

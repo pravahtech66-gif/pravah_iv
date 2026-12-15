@@ -306,7 +306,8 @@ Topic: `pravah/boxes/{boxId}/restart/request`
 ```
 
 Unlike other requests, `sentAt` is required, with a time zone: the box ignores a restart without it, or
-one more than 15 seconds before or after the box's own time, without replying.
+one more than 15 seconds before the box's own time, without replying. A `sentAt` more than 15 seconds
+after the box's own time is answered with 425 (below).
 
 ### Reply: box → platform
 
@@ -320,9 +321,29 @@ Topic: `pravah/boxes/{boxId}/restart/reply`
 |---|---|
 | 200 | The box is about to reboot. |
 | 503 | The box is not permitted to reboot itself and stays up (`reboot_not_permitted`). |
+| 429 | The box booted less than 30 minutes ago (`restart_too_soon`). The box stays up; ask again later. |
+| 409 | The system package manager is running (`package_upgrade_running`). The box stays up; ask again later. |
+| 425 | The request's `sentAt` is more than 15 seconds ahead of the box's clock, so the box clock is behind (`clock_skew`). The reply also carries `clockSkewSeconds`, the whole seconds `sentAt` is ahead. The box stays up. |
+
+The box checks in this order: permission (503), then uptime (429), then package manager (409). The first
+refusal that applies is the one sent. The 425 comes before all of them, from the `sentAt` check, and
+nothing else is checked after it.
+
+Only a box clock that is behind is reported. A request whose `sentAt` is more than 15 seconds in the box's
+past still gets no reply: it could be an old request replayed, or a box clock that is ahead, and the box
+cannot tell which. The platform treats a missing reply together with an unchanged `bootId` as failed.
+
+The 30-minute rule keeps a box that is already restarting, or whose restart did not fix it, from being
+rebooted again in a loop. Only a 200 is followed by a reboot.
 
 A 200 is sent before the reboot, so it does not prove the box came back. The platform confirms that by
-pinging until a reply's `bootId` differs from the one it had before.
+pinging until a reply's `bootId` differs from the one it had before, within a few minutes of the 200. A
+`bootId` that has not changed by then means the restart failed; the platform treats it as failed and does
+not send the request again by itself.
+
+The platform must not retry a restart request on its own, whether no reply came or the reply was lost:
+every fresh request the box receives reboots it again. A restart is confirmed only by a changed `bootId`
+in a later ping reply, never by sending the request again.
 
 ## Results
 

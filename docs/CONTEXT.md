@@ -1209,10 +1209,41 @@ behave alike; keep the two in step when either changes.
 
 - **A restart needs a readable `sentAt`**, unlike other requests, which are processed without one. Acting
   twice on a GCP request changes nothing; acting on an old restart takes a working station down.
-- **A `sentAt` in the future is refused too.** A retained message with a far-off date would otherwise reboot
-  the box on every connect.
-- **The permission is asked first** (`CanReboot`), so a box without the polkit rule answers 503 instead of
-  promising a restart it cannot do.
+- **A `sentAt` in the future is refused too** (answered 425, see below). A box clock that has drifted, or a platform clock that is
+  wrong, would otherwise let a request dated ahead stay fresh for longer than 15 s; a mistaken or forged
+  far-off date would make the request act whenever it arrived. Retained messages are not the reason: the
+  platform policy does not grant `iot:RetainPublish`, and the agent connects with `clean_start=True`, so
+  nothing queued is redelivered on connect.
+- **A box that booted less than 30 minutes ago answers 429 `restart_too_soon`** (`MINIMUM_UPTIME_BEFORE_RESTART_SECONDS`),
+  so a restart that did not fix the box cannot become a reboot loop. The age is the uptime from
+  `/proc/uptime` (`read_box_uptime_seconds`), not a boot timestamp: the box reads only the random boot id
+  elsewhere, and a wall-clock boot time moves when the clock is corrected. A box whose uptime cannot be
+  read restarts.
+- **A running package manager answers 409 `package_upgrade_running`**, because a reboot in the middle of an
+  upgrade can leave dpkg half-configured. The check (`package_manager_is_running`, injected into the
+  service) has two parts. It probes a POSIX lock (`fcntl.lockf`, shared and non-blocking) on
+  `/var/lib/dpkg/lock-frontend` and `/var/lib/dpkg/lock`: dpkg and apt take those with `F_SETLK`, and Linux
+  keeps POSIX locks and `flock` locks apart, so a `flock` probe could never see them. A file that cannot be
+  opened (the files are normally root-only, so the `pravah` user usually cannot) counts as not held. It also
+  scans `/proc` for an `apt`, `apt-get` or `dpkg` process by exact `comm`. `comm` `unattended-upgr` is not
+  enough: on Ubuntu 24.04 `unattended-upgrades.service` always runs the Python script
+  `unattended-upgrade-shutdown --wait-for-signal`, which has the same truncated `comm`, so matching it
+  would refuse every restart. For that `comm` the process counts only when `/proc/<pid>/cmdline` names the
+  script `unattended-upgrade` (the worker), after skipping a leading interpreter; an unreadable `cmdline`
+  is skipped. A machine without the files or `/proc` counts as not running.
+- **Only a future-dated `sentAt` is answered, with 425 `clock_skew`.** A request dated more than 15 s ahead of
+  the box clock cannot be a replay, since a replayed request is always older than its original time, so the
+  only explanation is that the box clock is behind, and saying so is safe. The reply carries
+  `clockSkewSeconds` (whole seconds, rounded) and the box does not reboot. It is sent from the executor like
+  the other replies, so the MQTT callback never waits on the publish. A stale `sentAt` (more than 15 s in the
+  past) stays dropped without a reply: it could be a replay or a box clock that is ahead, and replying would
+  tell a replaying sender that the box is listening. Real clock-sync reporting (`clockSynced`,
+  `clockOffsetSeconds` in the ping reply) belongs to the PR5 follow-up.
+- **The permission is asked first** (`CanReboot`), before the uptime and package manager checks, so a box
+  without the polkit rule answers 503 instead of promising a restart it cannot do. A missing rule is a
+  deterministic setup fault and must not hide behind a 30-minute 429. The order is 503, then 429, then 409.
+- **A box that power-cycles more often than every 30 minutes cannot be restarted remotely**, by design: it
+  answers 429 every time.
 - **The reply is sent, and waited for up to 5 s, before the reboot.** If it cannot be sent the box still
   reboots: the request arrived, and a box with a failing link is one a user wants restarted.
 - **No wait for the clip in progress.** Restart is used when the box is misbehaving, and the clip cycle may
@@ -1366,6 +1397,10 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   (`reboot-multiple-sessions`) but not `ignore-inhibit`, so a blocking inhibitor lock still refuses the
   reboot. A delaying lock only postpones it, so do not assume a package upgrade is protected. The rule
   applies to every process of that user, not only the agent.
+- **That includes `pravah-app`.** The LSPIV Flask app on `127.0.0.1:5002` also runs as `pravah`
+  (`deploy/pravah-app.service`), so it, and any code that gets to run inside it, can reboot the box
+  without a password. The polkit rule cannot tell the two services apart, because it matches the user,
+  not the unit.
 
 ## deploy/pravah-app.service
 
