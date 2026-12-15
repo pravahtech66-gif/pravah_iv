@@ -7,8 +7,10 @@ from pravah_agent.datamodels.captured_snapshot import CapturedSnapshot
 
 LOCAL_APP_TIMEOUT_SECONDS = 5
 GCP_APPLY_TIMEOUT_SECONDS = 10
+CAMERA_REPLACE_TIMEOUT_SECONDS = 10
 CAPTURE_SNAPSHOT_PATH = "/api/stream/snapshot/capture"
 APPLY_GCPS_PATH = "/api/stream/gcps/apply"
+CAMERA_ADDRESS_PATH = "/api/camera/address"
 RESULTS_OUTBOX_PATH = "/api/results/outbox"
 RESULT_PHOTOS_PATH = "/api/results/photos"
 
@@ -30,6 +32,12 @@ class ResultPhotoChangedError(Exception):
 
 @dataclass(frozen=True)
 class GcpApplyOutcome:
+    status: int
+    reason: str
+
+
+@dataclass(frozen=True)
+class CameraReplaceOutcome:
     status: int
     reason: str
 
@@ -89,6 +97,19 @@ class LocalAppClient:
         if status in (400, 404, 503):
             return GcpApplyOutcome(status, str(response_body.get("error", "")))
         return GcpApplyOutcome(500, f"the local app answered {status}")
+
+    def replace_camera_address(self, camera_url) -> CameraReplaceOutcome:
+        try:
+            status, response_body = self._call_json(
+                "POST", CAMERA_ADDRESS_PATH, {"rtsp_url": camera_url}, CAMERA_REPLACE_TIMEOUT_SECONDS
+            )
+        except LocalAppError as failure:
+            return CameraReplaceOutcome(503, str(failure))
+        if status == 200:
+            return CameraReplaceOutcome(200, "replaced")
+        if status in (400, 503):
+            return CameraReplaceOutcome(status, str(response_body.get("error", "")))
+        return CameraReplaceOutcome(500, f"the local app answered {status}")
 
     def list_unreported_results(self, limit: int) -> list:
         status, response_body = self._call_json("GET", f"{RESULTS_OUTBOX_PATH}?limit={limit}&order=newest")

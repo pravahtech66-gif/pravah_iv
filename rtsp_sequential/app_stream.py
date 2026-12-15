@@ -42,6 +42,10 @@ from streaming.durable_write import write_file_durably
 from streaming.log_redaction import redact_camera_address_in_request_log
 from streaming.clip_manifest import mask_url_password, read_video_stream_info
 from streaming.sequential_cycle import _sequential_cycle_thread
+from streaming.camera_address import (
+    is_camera_address, known_camera_address, load_station_state_or_default, replace_camera_address,
+    station_change_lock,
+)
 from streaming.single_frame import grab_single_frame
 from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
 from streaming.station_state import load_station_state, save_station_state
@@ -219,14 +223,15 @@ def _save_session_station_state(running):
 
 @app.route("/api/stream/stop", methods=["POST"])
 def api_stream_stop():
-    with session_lock:
-        if session["status"] not in ("running",):
-            return jsonify({"error": "No active session"}), 400
-        session["status"] = "stopping"
-        stop_event = session["_stop_event"]
-        if stop_event is not None:
-            stop_event.set()
-        _save_session_station_state(running=False)
+    with station_change_lock:
+        with session_lock:
+            if session["status"] not in ("running",):
+                return jsonify({"error": "No active session"}), 400
+            session["status"] = "stopping"
+            stop_event = session["_stop_event"]
+            if stop_event is not None:
+                stop_event.set()
+            _save_session_station_state(running=False)
 
     _slog("Stop requested by client")
     return jsonify({"ok": True})
@@ -264,11 +269,12 @@ def api_stream_config():
     new_duration = int(new_duration)
     new_duration = max(30, min(new_duration, 600))
 
-    with session_lock:
-        session["batch_duration_s"] = new_duration
-        session["_drop_current_batch"] = True
-        if session["status"] == "running":
-            _save_session_station_state(running=True)
+    with station_change_lock:
+        with session_lock:
+            session["batch_duration_s"] = new_duration
+            session["_drop_current_batch"] = True
+            if session["status"] == "running":
+                _save_session_station_state(running=True)
 
     _slog(f"Batch duration changed to {new_duration}s")
     return jsonify({"ok": True})
@@ -288,16 +294,8 @@ def _preview_is_fresh() -> bool:
         return False
 
 
-def _known_camera_address():
-    with session_lock:
-        if session["status"] == "running":
-            return session["rtsp_url"]
-    saved_state = load_station_state()
-    return saved_state["rtsp_url"] if saved_state is not None else None
-
-
 def _grab_frame_from_known_camera() -> bool:
-    rtsp_url = _known_camera_address()
+    rtsp_url = known_camera_address()
     return rtsp_url is not None and grab_single_frame(rtsp_url, PREVIEW_PATH)
 
 
@@ -383,6 +381,23 @@ def api_stream_snapshot_capture():
     return response
 
 
+@app.route("/api/camera/address", methods=["POST"])
+def api_camera_address_replace():
+    body = request.get_json(silent=True)
+    rtsp_url = body.get("rtsp_url") if isinstance(body, dict) else None
+    if not is_camera_address(rtsp_url):
+        return jsonify({"ok": False, "error": "the camera address must start with rtsp://"}), 400
+    with session_lock:
+        session_status = session["status"]
+    if session_status == "stopping":
+        return jsonify({"ok": False, "error": "the session is stopping; try again shortly"}), 503
+    if not grab_single_frame(rtsp_url, PREVIEW_PATH):
+        return jsonify({"ok": False, "error": "no picture from the new address; the old address is kept"}), 503
+    replace_camera_address(rtsp_url)
+    _slog("Camera address replaced")
+    return jsonify({"ok": True})
+
+
 @app.route("/api/stream/gcps/apply", methods=["POST"])
 def api_stream_gcps_apply():
     body = request.get_json(silent=True)
@@ -390,7 +405,8 @@ def api_stream_gcps_apply():
         return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
     try:
         pipeline_config = build_pipeline_config(body)
-        _apply_pipeline_config(pipeline_config, body["snapshot_id"])
+        with station_change_lock:
+            _apply_pipeline_config(pipeline_config, body["snapshot_id"])
     except GcpApplyError as failure:
         return jsonify({"ok": False, "error": failure.reason}), failure.status
     return jsonify({"ok": True})
@@ -406,7 +422,7 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
         return
     if session_status == "stopping":
         raise GcpApplyError(503, "the session is stopping; try again shortly")
-    saved_state = load_station_state()
+    saved_state = load_station_state_or_default()
     if saved_state is None:
         raise GcpApplyError(503, "no camera address is saved on the box")
     if not _check_ffmpeg():
