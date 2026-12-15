@@ -86,7 +86,7 @@ class LocalAppClient:
         return GcpApplyOutcome(500, f"the local app answered {status}")
 
     def list_unreported_results(self, limit: int) -> list:
-        status, response_body = self._call_json("GET", f"{RESULTS_OUTBOX_PATH}?limit={limit}")
+        status, response_body = self._call_json("GET", f"{RESULTS_OUTBOX_PATH}?limit={limit}&order=newest")
         results = response_body.get("results")
         if status != 200 or not isinstance(results, list):
             raise LocalAppError(f"the local app answered {status} to the results list")

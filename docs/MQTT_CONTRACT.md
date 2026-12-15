@@ -95,7 +95,9 @@ receiving the reply. It does not depend on the box's clock being right. `boxTime
 
 ## Snapshot
 
-Gets the camera's latest picture to the user within about 3 seconds, so GCPs can be marked on it.
+Gets the camera's latest picture to the user within about 3 seconds, so GCPs can be marked on it. While a box is
+processing it has no recent picture and opens the camera for one, which takes up to 4 seconds (it waits for a
+keyframe), so the platform's snapshot timeout should be at least 8 seconds.
 The request travels over MQTT. The picture does not: it is far larger than IoT Core's 128 KB
 message limit, so the box uploads it over HTTPS to the platform, which hands it to the user whose
 click started the request.
@@ -137,6 +139,8 @@ X-Image-Height: 1440
 ```
 
 The body is the JPEG. `X-Snapshot-Id` names the full-resolution frame the box keeps (its last 5).
+The box keeps them in RAM, so a box reboot discards every held snapshot: a GCP apply naming one
+then gets 404 (`snapshot_expired`), and the platform must take a new snapshot.
 `X-Source-*` is that frame's size and `X-Image-*` the size of the picture sent. A click at (x, y) on
 the sent picture is at (x, y) × `X-Source-Width` / `X-Image-Width` on the stored frame.
 

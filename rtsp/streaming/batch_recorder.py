@@ -4,6 +4,7 @@ import time
 
 from streaming.config import STREAM_TMP, BATCH_COOLDOWN_S
 from streaming.session import session, session_lock, _slog
+from streaming.clip_manifest import mask_url_password
 from streaming.recorder import get_camera_recorder
 from streaming.clip_cutter import wait_for_latest_clip
 from streaming.clip_integrity import check_clip_integrity
@@ -12,7 +13,7 @@ from streaming.video_files import _cleanup_file, _trigger_batch_save
 
 
 def _recorder_thread(rtsp_url: str, stop_event: threading.Event) -> None:
-    _slog(f"Recorder starting: {rtsp_url}")
+    _slog(f"Recorder starting: {mask_url_password(rtsp_url)}")
     recorder = get_camera_recorder()
     recorder.start_recording(rtsp_url)
 
