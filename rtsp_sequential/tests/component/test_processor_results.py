@@ -277,7 +277,7 @@ def test_a_measurement_that_works_on_a_replaced_camera_settles_it(processor_envi
     assert not marker_path.exists()
 
 
-def test_a_measurement_that_fails_on_a_replaced_camera_asks_for_new_gcps(processor_environment, tmp_path):
+def test_a_measurement_that_fails_on_a_replaced_camera_reports_it_as_unproven(processor_environment, tmp_path):
     import streaming.results_outbox as results_outbox
     environment = processor_environment
     marker_path = _replaced_camera_marker(environment, tmp_path)
@@ -342,7 +342,7 @@ def test_a_clip_from_the_old_camera_does_not_settle_the_replaced_one(processor_e
     assert marker_path.exists()
 
 
-def test_a_measurement_that_times_out_on_a_replaced_camera_asks_for_new_gcps(processor_environment, tmp_path):
+def test_a_measurement_that_times_out_on_a_replaced_camera_reports_it_as_unproven(processor_environment, tmp_path):
     import streaming.results_outbox as results_outbox
     environment = processor_environment
     _replaced_camera_marker(environment, tmp_path)
