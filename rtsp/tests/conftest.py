@@ -47,3 +47,15 @@ def isolate_station_files(tmp_path, monkeypatch):
     from streaming import config as streaming_config
     monkeypatch.setattr(streaming_config, "STATION_STATE_PATH", tmp_path / "station_state.json")
     monkeypatch.setattr(streaming_config, "RESULTS_OUTBOX_DIR", tmp_path / "results_outbox")
+
+
+@pytest.fixture(autouse=True)
+def isolate_sensor_settings(tmp_path, monkeypatch):
+    import app_stream
+    from streaming import config as streaming_config
+    from streaming import water_level_sensor
+    sensor_settings_path = tmp_path / "sensor_config.json"
+    monkeypatch.setattr(streaming_config, "SENSOR_CONFIG_PATH", sensor_settings_path)
+    monkeypatch.setattr(app_stream, "SENSOR_CONFIG_PATH", sensor_settings_path)
+    monkeypatch.setattr(water_level_sensor, "_latest_reading", None)
+    monkeypatch.setattr(water_level_sensor, "_sensor_fault_since_epoch_seconds", None)
