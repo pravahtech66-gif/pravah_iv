@@ -1,9 +1,13 @@
+import bisect
 import math
 import pathlib
+import statistics
+import subprocess
 from typing import Optional
 
 import numpy as np
 
+from streaming.clip_integrity import PROBE_TIMEOUT_S
 from streaming.config import cv2
 from streaming.models.fitness_verdict import FitnessVerdict
 
@@ -35,6 +39,10 @@ DARK_PENALTY = 3.0
 LOW_CONFIDENCE_SCORE = 6.0
 
 MAX_CAMERA_SHIFT_PX = 3.0
+
+MAX_SEEK_DECODED_FRACTION = 0.5
+MAX_FRAME_INTERVAL_RATIO = 1.5
+KEYFRAME_FLAG = "K"
 
 
 def assess_clip_fitness(clip_path: pathlib.Path, pipeline_config: dict,
@@ -72,17 +80,36 @@ def assess_clip_fitness(clip_path: pathlib.Path, pipeline_config: dict,
 
 
 def _read_frame_pairs(clip_path):
+    total = _frame_total(clip_path)
+    if total <= FRAME_GAP:
+        return []
+    starts = sorted(set(np.linspace(0, total - 1 - FRAME_GAP, PAIR_COUNT)
+                        .round().astype(int).tolist()))
+    wanted = set(starts) | {start + FRAME_GAP for start in starts}
+    grey = None
+    keyframes = _regular_clip_keyframes(clip_path, total)
+    if keyframes is not None and _seeking_saves_decoding(keyframes, wanted):
+        grey = _grey_frames_by_seeking(clip_path, wanted, keyframes)
+    if grey is None:
+        grey = _grey_frames_in_sequence(clip_path, wanted)
+    return [(grey[start], grey[start + FRAME_GAP])
+            for start in starts if start + FRAME_GAP in grey]
+
+
+def _frame_total(clip_path):
     cap = cv2.VideoCapture(str(clip_path))
     try:
         if not cap.isOpened():
-            return []
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        if total <= FRAME_GAP:
-            return []
-        starts = sorted(set(np.linspace(0, total - 1 - FRAME_GAP, PAIR_COUNT)
-                            .round().astype(int).tolist()))
-        wanted = set(starts) | {start + FRAME_GAP for start in starts}
-        grey = {}
+            return 0
+        return int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
+
+
+def _grey_frames_in_sequence(clip_path, wanted):
+    cap = cv2.VideoCapture(str(clip_path))
+    grey = {}
+    try:
         for index in range(max(wanted) + 1):
             if index in wanted:
                 ok, frame = cap.read()
@@ -91,8 +118,62 @@ def _read_frame_pairs(clip_path):
                 grey[index] = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             elif not cap.grab():
                 break
-        return [(grey[start], grey[start + FRAME_GAP])
-                for start in starts if start + FRAME_GAP in grey]
+        return grey
+    finally:
+        cap.release()
+
+
+def _regular_clip_keyframes(clip_path, total):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", str(clip_path)],
+            capture_output=True, text=True, timeout=PROBE_TIMEOUT_S).stdout
+        packets = []
+        for line in out.split():
+            pts, flags = line.split(",")
+            packets.append((float(pts), KEYFRAME_FLAG in flags))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if len(packets) != total:
+        return None
+    packets.sort()
+    intervals = [later[0] - earlier[0] for earlier, later in zip(packets, packets[1:])]
+    if not intervals or max(intervals) > MAX_FRAME_INTERVAL_RATIO * statistics.median(intervals):
+        return None
+    keyframes = [index for index, packet in enumerate(packets) if packet[1]]
+    return keyframes if keyframes and keyframes[0] == 0 else None
+
+
+def _seeking_saves_decoding(keyframes, wanted):
+    decoded = 0
+    position = 0
+    for index in sorted(wanted):
+        start = max(position, keyframes[bisect.bisect_right(keyframes, index) - 1])
+        decoded += index - start + 1
+        position = index + 1
+    return decoded <= MAX_SEEK_DECODED_FRACTION * (max(wanted) + 1)
+
+
+def _grey_frames_by_seeking(clip_path, wanted, keyframes):
+    cap = cv2.VideoCapture(str(clip_path))
+    grey = {}
+    position = 0
+    try:
+        for index in sorted(wanted):
+            if keyframes[bisect.bisect_right(keyframes, index) - 1] > position:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, index)
+                position = index
+            while position < index:
+                if not cap.grab():
+                    return None
+                position += 1
+            ok, frame = cap.read()
+            position = index + 1
+            if not ok or int(cap.get(cv2.CAP_PROP_POS_FRAMES)) != position:
+                return None
+            grey[index] = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return grey
     finally:
         cap.release()
 

@@ -219,12 +219,31 @@ def test_the_outbox_lists_newest_first_when_asked(client, clean_state):
     assert batches == [2, 1, 0]
 
 
+def test_a_photo_discard_with_the_content_hash_is_refused_with_409_when_the_photo_was_replaced(client, clean_state, tmp_path):
+    import hashlib
+    source = tmp_path / "overlay.png"
+    source.write_bytes(b"first")
+    result = {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}
+    results_outbox.queue_result_for_report(result, 1.0, source)
+    photo_name = results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
+    sha256_of_what_was_read = hashlib.sha256(client.get(f"/api/results/photos/{photo_name}").data).hexdigest()
+    source.write_bytes(b"late")
+    results_outbox.queue_result_for_report(result, 1.0, source)
+
+    response = client.delete(f"/api/results/photos/{photo_name}?sha256={sha256_of_what_was_read}")
+
+    assert response.status_code == 409
+    assert client.get(f"/api/results/photos/{photo_name}").data == b"late"
+    sha256_of_late = hashlib.sha256(b"late").hexdigest()
+    assert client.delete(f"/api/results/photos/{photo_name}?sha256={sha256_of_late}").status_code == 200
+
+
 def test_a_queued_photo_can_be_listed_read_and_discarded(client, clean_state, tmp_path):
     source = tmp_path / "overlay.png"
     source.write_bytes(b"png-bytes")
-    result_id = results_outbox.queue_result_for_report(
+    results_outbox.queue_result_for_report(
         {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}, 1.0, source)
-    photo_name = f"{result_id}.png"
+    photo_name = results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
 
     assert client.get("/api/results/photos").get_json() == {"photos": [photo_name]}
     response = client.get(f"/api/results/photos/{photo_name}")
@@ -308,3 +327,113 @@ def test_first_gcps_from_the_platform_start_the_camera_from_the_address_setting(
 
     assert response.status_code == 200
     assert [launch[:2] for launch in environment["launches"]] == [("rtsp://installed", 60)]
+
+
+def test_the_arrow_photo_interval_reads_six_hours_until_it_is_set(client, clean_state):
+    assert client.get("/api/arrow-photo/interval").get_json() == {"interval_minutes": 360}
+
+
+def test_an_arrow_photo_interval_of_thirty_minutes_or_more_is_saved(client, clean_state):
+    response = client.put("/api/arrow-photo/interval", json={"interval_minutes": 30})
+
+    assert response.status_code == 200
+    assert client.get("/api/arrow-photo/interval").get_json() == {"interval_minutes": 30}
+
+
+@pytest.mark.parametrize("body", [{"interval_minutes": 29}, {"interval_minutes": "60"}, {"interval_minutes": True}, {}, []])
+def test_an_arrow_photo_interval_below_thirty_minutes_or_malformed_is_refused(client, clean_state, body):
+    response = client.put("/api/arrow-photo/interval", json=body)
+
+    assert response.status_code == 400
+    assert client.get("/api/arrow-photo/interval").get_json() == {"interval_minutes": 360}
+
+
+def stop_requested_during_the_running_state_write(monkeypatch):
+    import threading
+    import time
+
+    real_save_station_state = app_stream.save_station_state
+    stop_threads = []
+
+    def save_with_a_stop_racing_it(*arguments, **keyword_arguments):
+        if keyword_arguments.get("running") and not stop_threads:
+            stopper = threading.Thread(target=lambda: app_stream.app.test_client().post("/api/stream/stop"))
+            stopper.start()
+            stop_threads.append(stopper)
+            time.sleep(0.2)
+        real_save_station_state(*arguments, **keyword_arguments)
+
+    monkeypatch.setattr(app_stream, "save_station_state", save_with_a_stop_racing_it)
+    return stop_threads
+
+
+def set_running_session_with_config():
+    import threading
+
+    set_session("running")
+    with session_lock:
+        session["_stop_event"] = threading.Event()
+        session["_pipeline_config"] = dict(STORED_CONFIG)
+
+
+def test_a_stop_during_a_clip_length_change_leaves_the_station_stopped(client, clean_state, monkeypatch):
+    set_running_session_with_config()
+    stop_threads = stop_requested_during_the_running_state_write(monkeypatch)
+
+    client.patch("/api/stream/config", json={"batch_duration_s": 90})
+    for stopper in stop_threads:
+        stopper.join(timeout=5)
+
+    saved_state = load_station_state()
+    assert saved_state["running"] is False
+    assert saved_state["batch_duration_s"] == 90
+
+
+def test_a_stop_during_a_gcp_apply_to_the_running_session_leaves_the_station_stopped(
+        client, clean_state, environment, monkeypatch):
+    set_running_session_with_config()
+    stop_threads = stop_requested_during_the_running_state_write(monkeypatch)
+
+    response = client.post("/api/stream/gcps/apply", json=apply_body())
+    for stopper in stop_threads:
+        stopper.join(timeout=5)
+
+    assert response.status_code == 200
+    saved_state = load_station_state()
+    assert saved_state["running"] is False
+    with session_lock:
+        assert saved_state["pipeline_config"] == session["_pipeline_config"]
+        assert saved_state["gcp_candidate"] == session["_gcp_candidate"]
+
+
+def test_the_fallback_for_a_running_session_is_chosen_under_the_session_lock(
+        client, clean_state, environment, monkeypatch):
+    set_running_session_with_config()
+    lock_held_while_choosing_fallback = []
+    monkeypatch.setattr(app_stream, "keep_previous_reference_for_candidate",
+                        lambda: lock_held_while_choosing_fallback.append(session_lock.locked()))
+
+    client.post("/api/stream/gcps/apply", json=apply_body())
+
+    assert lock_held_while_choosing_fallback == [True]
+
+
+def test_a_saved_running_session_is_resumed_on_start_up(clean_state, environment, monkeypatch):
+    candidate = {"id": "c" * 32, "previous_pipeline_config": {"h_a": 0.25}}
+    save_station_state("rtsp://saved", 75, STORED_CONFIG, running=True, gcp_candidate=candidate)
+    launches = []
+    monkeypatch.setattr(app_stream, "_launch_session",
+                        lambda rtsp_url, batch_duration_s, config, gcp_candidate=None:
+                        launches.append((rtsp_url, batch_duration_s, config, gcp_candidate)))
+
+    app_stream._resume_saved_session()
+
+    assert launches == [("rtsp://saved", 75, STORED_CONFIG, candidate)]
+
+
+def test_a_session_the_operator_stopped_is_not_resumed_on_start_up(clean_state, environment):
+    save_station_state("rtsp://saved", 75, STORED_CONFIG, running=False)
+
+    app_stream._resume_saved_session()
+
+    assert environment["launches"] == []

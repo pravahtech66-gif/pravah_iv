@@ -25,6 +25,7 @@ ARROW_PHOTO_SUFFIX = "_camera_overlay_quasi.png"
 RESOLUTION_DIFFERS_REASON = "camera resolution differs from the picture the GCPs were marked on — mark them again"
 REPLACED_CAMERA_FAILED_REASON = "the measurement failed on the replaced camera"
 REPORTED_FAILURE_TEXT_MAX_LENGTH = 200
+SESSION_RESULTS_MAX_COUNT = 1000
 
 
 def _assess_fitness_or_none(clip_path, config):
@@ -77,7 +78,10 @@ def _rejection_result(batch_idx, reason, phase_times, fitness_fields) -> dict:
 def _record_session_result(result, stop_event: threading.Event) -> None:
     with session_lock:
         if session["_stop_event"] in (None, stop_event):
-            session["results"].append(result)
+            results = session["results"]
+            results.append(result)
+            if len(results) > SESSION_RESULTS_MAX_COUNT:
+                del results[: len(results) - SESSION_RESULTS_MAX_COUNT]
 
 
 def _queue_result_for_report_or_log(result, config, arrow_photo_path=None):
@@ -244,6 +248,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     session["batch_index_processing"] = None
                 batch_finished_event.set()
 
-    if not session_was_replaced(stop_event):
-        clear_session_files()
+    with session_lock:
+        if session["_stop_event"] in (None, stop_event):
+            clear_session_files()
     _slog("Processor thread exiting")

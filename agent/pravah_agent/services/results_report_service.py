@@ -25,11 +25,13 @@ class ResultsReportService:
         monotonic_clock: Callable[[], float] = time.monotonic,
         executor: Optional[ThreadPoolExecutor] = None,
         report_photo_keys: bool = False,
+        photo_store_folder: str = "",
     ):
         self._mqtt_client = mqtt_client
         self._local_app_client = local_app_client
         self._box_id = box_id
         self._report_photo_keys = report_photo_keys
+        self._photo_store_folder = photo_store_folder.strip("/")
         self._monotonic_clock = monotonic_clock
         self._executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="results-ack")
         topic_prefix = f"pravah/boxes/{box_id}/results/"
@@ -69,7 +71,9 @@ class ResultsReportService:
         published = {key: value for key, value in report.items() if key != "arrowPhotoName"}
         photo_name = report.get("arrowPhotoName")
         if self._report_photo_keys and isinstance(photo_name, str):
-            published["arrowPhotoKey"] = f"{self._box_id}/{photo_name}"
+            published["arrowPhotoKey"] = "/".join(
+                part for part in (self._photo_store_folder, self._box_id, photo_name) if part
+            )
         return published
 
     def _publish_pending_results_forever(self) -> None:
