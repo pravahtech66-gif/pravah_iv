@@ -23,6 +23,10 @@ IoT Core → **Security → Policies → Create policy** → *JSON* tab. Do this
 | `pravah-box` | [`box-policy.json`](box-policy.json) |
 | `pravah-platform` | [`platform-policy.json`](platform-policy.json) |
 
+When a feature adds topics, the policy documents here change. An existing policy must be edited
+in the console to match (IoT Core → Security → Policies → the policy → Create new version, set as
+active); a box does not receive a new kind of message until it is.
+
 In each, replace `REGION` and `ACCOUNT_ID` with your values before saving. Leave
 `${iot:Connection.Thing.ThingName}` exactly as it is. IoT Core fills it in per
 connection, which is what restricts each box to its own topics.
@@ -88,3 +92,14 @@ curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/b
   to subscribe.
 - IoT Core → **Monitor** and CloudWatch Logs (after enabling logging under
   **Settings → Logs**, level *Warning*) show policy denials.
+
+## Rollout checklist for a new agent version
+
+1. Update the `pravah-box` and `pravah-platform` policies in AWS from `box-policy.json` and
+   `platform-policy.json` and make the new version the default. Without this, IoT Core silently
+   refuses the new subscriptions and the box looks fine but never answers snapshot, GCP or results
+   messages.
+2. Set `PRAVAH_PLATFORM_BASE_URL` (an `https://` address) in `/etc/pravah/agent.env` on the box.
+3. Deploy the agent and restart `pravah-agent`.
+4. In the IoT Core **MQTT test client**, subscribe to `pravah/boxes/<thing name>/#` and confirm the
+   box answers a ping before testing the other messages.

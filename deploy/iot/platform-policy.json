@@ -9,17 +9,32 @@
     {
       "Effect": "Allow",
       "Action": "iot:Publish",
-      "Resource": "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/ping/request"
+      "Resource": [
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/ping/request",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/snapshot/request",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/gcp/apply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/results/ack"
+      ]
     },
     {
       "Effect": "Allow",
       "Action": "iot:Subscribe",
-      "Resource": "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/ping/reply"
+      "Resource": [
+        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/ping/reply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/snapshot/reply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/gcp/reply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/results/report"
+      ]
     },
     {
       "Effect": "Allow",
       "Action": "iot:Receive",
-      "Resource": "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/ping/reply"
+      "Resource": [
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/ping/reply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/snapshot/reply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/gcp/reply",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/results/report"
+      ]
     }
   ]
 }
