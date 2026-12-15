@@ -282,9 +282,11 @@ The box takes up to 4 seconds to check the new address, so the platform should w
 Send this message after a camera swap even if the address and password stay the same.
 
 The box keeps its GCPs and tries them on the new camera. If they do not fit (the view moved, the resolution
-differs, or the measurement fails or times out), it reports `camera_moved` results until new GCPs are applied.
-`fitnessReasons` says which; after a failed or timed out measurement, `fitnessScore` and `fitnessStatus` are
-`null`. If GCPs applied just before the change had not yet measured a clip, a failure reports `gcp_rejected`
+differs), it reports `camera_moved` results until new GCPs are applied. If the measurement fails or times out
+instead, it reports `camera_replaced_unproven` results until a clip measures successfully: the cause may be night
+or fog and not the GCPs. On `camera_replaced_unproven` the platform should show "camera replaced, waiting for a
+usable clip" and should NOT ask for new GCPs. `fitnessReasons` says which; after a failed or timed out
+measurement, `fitnessScore` and `fitnessStatus` are `null`. If GCPs applied just before the change had not yet measured a clip, a failure reports `gcp_rejected`
 first, as described under Results. A similar view with a different lens can pass these checks, so after a camera change the platform should ask the user to
 confirm the GCPs on a new snapshot.
 
@@ -324,7 +326,9 @@ Topic: `pravah/boxes/{boxId}/results/report`
   report with the same one.
 - `status` is `ok` for a measurement, or `camera_moved` when the clip was judged unfit and the
   algorithm was skipped; the speeds are then `null` and the station needs its GCPs entered again.
-  After a camera replace it is also sent when the algorithm failed or timed out on the new camera.
+  After a camera replace, a clip where the algorithm failed or timed out on the new camera is reported as
+  `camera_replaced_unproven` instead: the speeds are `null`, `fitnessReasons` holds the failure text, and the
+  platform should show "camera replaced, waiting for a usable clip" and not ask for new GCPs.
   `gcp_rejected` means the GCPs applied most recently made the algorithm fail on a clip, so the box
   went back to the previous GCPs and reference picture; `fitnessReasons` holds the failure text,
   the speeds are `null`, and `waterSurfaceElevation` is the previous set's. The platform should tell

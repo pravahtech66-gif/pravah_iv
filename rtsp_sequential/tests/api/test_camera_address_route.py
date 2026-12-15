@@ -170,3 +170,76 @@ def test_a_password_kept_in_the_camera_path_is_not_logged(client, clean_state, c
     with session_lock:
         assert "secretword" not in "".join(session["log"])
     assert "secretword" not in caplog.text
+
+
+def test_a_replacement_after_stop_is_kept_when_the_last_clip_confirms_its_gcps(client, clean_state, camera):
+    from streaming.gcp_candidate import confirm_gcp_candidate
+    run_session(SAVED_CONFIG)
+    with session_lock:
+        session["_gcp_candidate"] = {"id": "candidate", "previous_pipeline_config": {"h_a": 0.4}}
+        gcp_candidate = session["_gcp_candidate"]
+        clip_camera_replacement_count = session["_camera_replacement_count"]
+    save_station_state(OLD_ADDRESS, 45, SAVED_CONFIG, running=True, gcp_candidate=gcp_candidate)
+    assert client.post("/api/stream/stop").status_code == 200
+    with session_lock:
+        session["status"] = "stopped"
+
+    assert replace_address(client).status_code == 200
+    assert confirm_gcp_candidate("candidate")
+    camera_address.mark_camera_proven(clip_camera_replacement_count)
+
+    assert load_station_state()["rtsp_url"] == NEW_ADDRESS
+    assert camera["marker"].exists()
+
+
+def test_a_replacement_after_stop_is_kept_when_the_last_clip_rejects_its_gcps(client, clean_state, camera):
+    from streaming.gcp_candidate import reject_gcp_candidate
+    run_session(SAVED_CONFIG)
+    with session_lock:
+        session["_gcp_candidate"] = {"id": "candidate", "previous_pipeline_config": {"h_a": 0.4}}
+        gcp_candidate = session["_gcp_candidate"]
+    save_station_state(OLD_ADDRESS, 45, SAVED_CONFIG, running=True, gcp_candidate=gcp_candidate)
+    assert client.post("/api/stream/stop").status_code == 200
+    with session_lock:
+        session["status"] = "stopped"
+
+    assert replace_address(client).status_code == 200
+    assert reject_gcp_candidate("candidate", 0, "bad geometry")
+
+    assert load_station_state()["rtsp_url"] == NEW_ADDRESS
+    assert camera["marker"].exists()
+
+
+def test_a_replacement_that_cannot_be_saved_leaves_no_marker_and_keeps_the_old_camera(
+        client, clean_state, camera, monkeypatch):
+    run_session(SAVED_CONFIG)
+    with session_lock:
+        camera_replacement_count_before = session["_camera_replacement_count"]
+
+    def failing_save(*arguments, **keyword_arguments):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(camera_address, "save_station_state", failing_save)
+
+    with pytest.raises(OSError):
+        camera_address.replace_camera_address(NEW_ADDRESS)
+
+    assert not camera["marker"].exists()
+    with session_lock:
+        assert session["rtsp_url"] == OLD_ADDRESS
+        assert session["_camera_replacement_count"] == camera_replacement_count_before
+
+
+def test_a_replacement_that_cannot_be_saved_keeps_an_earlier_unproven_marker(client, clean_state, camera, monkeypatch):
+    run_session(SAVED_CONFIG)
+    camera["marker"].write_bytes(b"")
+
+    def failing_save(*arguments, **keyword_arguments):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(camera_address, "save_station_state", failing_save)
+
+    with pytest.raises(OSError):
+        camera_address.replace_camera_address(NEW_ADDRESS)
+
+    assert camera["marker"].exists()

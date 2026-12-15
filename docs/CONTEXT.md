@@ -596,9 +596,23 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **A replaced camera keeps the old GCPs and tries them.** The marker file `replaced_camera_unproven` is written
   before the state (a power cut between the two leaves only a harmless marker) and removed by the first successful
   measurement of a clip from the current address. While it exists, a measurement that fails or times out is
-  reported as `camera_moved`, which asks the platform for new GCPs. A view that moved is caught by the camera check
-  as before. The cycle notes the address each clip was recorded from, because a replacement can land between the
-  recording and the measurement, and a success on the old camera's clip says nothing about the new one.
+  reported as `camera_replaced_unproven` (`_queue_replaced_camera_failure`), not `camera_moved`: night or fog
+  fails a clip just as a wrong view does, and `camera_moved` makes operators re-enter GCPs. The platform shows
+  "camera replaced, waiting for a usable clip" for it. A view that moved is caught by the camera check and still
+  reported as `camera_moved`.
+- **Clips are tied to a camera by `_camera_replacement_count`, not by address.** `replace_camera_address` raises the
+  count under the lock; the cycle notes the count when a recording starts, drops a clip whose count changed while
+  it was recorded, and hands the count to the processor. Only a clip with the current count settles the marker
+  (`mark_camera_proven`) or is reported as the measurement failing on the replaced camera
+  (`clip_is_from_current_camera`). The reason does not blame the GCPs, because night or fog can be the cause. An address comparison cannot tell a swap to a camera set up with the old address
+  apart from no swap, and a replacement can land between the recording and the measurement. The count lives only
+  in memory: `_reset_session` carries it across a stream start so an old session's last clip cannot match a new
+  session's count; after a reboot no clip of the old camera is left, and the marker on disk is what survives.
+- **`replace_camera_address` always sets `session["rtsp_url"]`,** running or not. After a stop the last clip can
+  still be measured, and `confirm_gcp_candidate` / `reject_gcp_candidate` save the state with `session["rtsp_url"]`;
+  a stale address there would undo the replacement.
+- **If saving the state fails** after the marker was written, `replace_camera_address` removes the marker again,
+  unless it was already there from an earlier replacement that is still unproven, and the old camera stays.
 - **GCPs applied but not yet proven when the camera is replaced:** a failure on the new camera first rejects them
   (`gcp_rejected`, previous GCPs back); the following clip then tries the previous ones.
 - **`station_change_lock`** makes replace, GCP apply, stop and clip length change take turns. Each reads the saved
@@ -1084,7 +1098,7 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
   before the session starts; `clear_work_directory` removes everything and runs at exit.
   `discard_unfinished_state_writes` runs once at start-up, before any writer, and removes the `*.tmp` files a power cut leaves in
   `STATE_DIR`.
-- `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_clip_camera_addresses` hands the address each clip was recorded from, and `_capture_times` hands each clip's raw capture
+- `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_clip_camera_replacement_counts` hands the camera replacement count each clip was recorded under (see `camera_address.py`), and `_capture_times` hands each clip's raw capture
   start and end from the cycle thread to the processor. `session_was_replaced` is true when a later start has installed its own stop event.
   A stop followed by a start while a clip is still being measured leaves the old processor running: without this check it deleted the new
   session's queued clip (clip numbers restart at 0, so the names collide), signalled the new cycle and cleared the new session's folders.

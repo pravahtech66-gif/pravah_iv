@@ -14,7 +14,7 @@ from streaming.clip_queue import take_oldest_clip
 from streaming.clip_integrity import check_clip_integrity
 from streaming.clip_fitness import assess_clip_fitness
 from streaming.clip_manifest import read_video_stream_info, write_clip_manifest
-from streaming.camera_address import mark_camera_proven, replaced_camera_is_unproven
+from streaming.camera_address import clip_is_from_current_camera, mark_camera_proven, replaced_camera_is_unproven
 from streaming.models.fitness_verdict import FitnessVerdict
 from streaming.video_files import _cleanup_file
 from streaming.results_outbox import queue_result_for_report
@@ -23,7 +23,7 @@ from piv import run_pipeline
 
 ARROW_PHOTO_SUFFIX = "_camera_overlay_quasi.png"
 RESOLUTION_DIFFERS_REASON = "camera resolution differs from the picture the GCPs were marked on — mark them again"
-REPLACED_CAMERA_FAILED_REASON = "the saved GCPs did not work with the replaced camera"
+REPLACED_CAMERA_FAILED_REASON = "the measurement failed on the replaced camera"
 REPORTED_FAILURE_TEXT_MAX_LENGTH = 200
 
 
@@ -49,7 +49,7 @@ def _clip_resolution_differs_from_reference(clip_path) -> bool:
 def _queue_replaced_camera_failure(batch_idx, failure_text, config) -> None:
     reason = f"{REPLACED_CAMERA_FAILED_REASON}: {failure_text[:REPORTED_FAILURE_TEXT_MAX_LENGTH]}"
     _queue_result_for_report_or_log(
-        {"batch": batch_idx, "ts": time.time(), "report_status": "camera_moved", "fitness_reasons": [reason]}, config)
+        {"batch": batch_idx, "ts": time.time(), "report_status": "camera_replaced_unproven", "fitness_reasons": [reason]}, config)
 
 
 def _clear_directory(directory) -> None:
@@ -105,7 +105,8 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
             duration_s = session["batch_duration_s"]
             session["batch_index_processing"] = batch_idx
             capture_started_at, capture_finished_at = session["_capture_times"].pop(batch_idx, (None, None))
-            clip_camera_address = session["_clip_camera_addresses"].pop(batch_idx, rtsp_url)
+            clip_camera_replacement_count = session["_clip_camera_replacement_counts"].pop(
+                batch_idx, session["_camera_replacement_count"])
 
         phase_times = {
             "capture_started_at": capture_started_at,
@@ -189,7 +190,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     _record_session_result(_rejection_result(
                         batch_idx, f"pipeline timed out after {_timeout}s",
                         phase_times, fitness_fields), stop_event)
-                    if replaced_camera_is_unproven():
+                    if replaced_camera_is_unproven() and clip_is_from_current_camera(clip_camera_replacement_count):
                         _queue_replaced_camera_failure(batch_idx, f"pipeline timed out after {_timeout}s", config)
                 elif _result_box[1] is not None:
                     pipeline_failure_text = str(_result_box[1]) or type(_result_box[1]).__name__
@@ -214,7 +215,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     _queue_result_for_report_or_log(
                         result, config, arrow_photo_path if arrow_photo_path.exists() else None)
                     confirm_gcp_candidate(gcp_candidate_id)
-                    mark_camera_proven(clip_camera_address)
+                    mark_camera_proven(clip_camera_replacement_count)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")
 
             audit_mp4 = audit_dir / f"vid_{batch_idx + 1}.mp4" if audit_dir else None
@@ -230,7 +231,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
             if pipeline_failure_text is not None:
                 if reject_gcp_candidate(gcp_candidate_id, batch_idx, pipeline_failure_text):
                     _slog(f"Batch {batch_idx}: the new GCPs failed; the previous GCPs are back in use")
-                elif replaced_camera_is_unproven():
+                elif replaced_camera_is_unproven() and clip_is_from_current_camera(clip_camera_replacement_count):
                     _queue_replaced_camera_failure(batch_idx, pipeline_failure_text, config)
         finally:
             replaced = session_was_replaced(stop_event)
