@@ -3,7 +3,6 @@ import threading
 import pytest
 
 import app_stream
-from streaming import station_state
 from streaming import camera_address
 from streaming import config as streaming_config
 from streaming.session import session, session_lock
@@ -141,7 +140,7 @@ def test_a_replacement_during_a_stop_is_kept_and_the_station_stays_stopped(
         client, clean_state, camera, monkeypatch):
     run_session(SAVED_CONFIG)
     save_station_state(OLD_ADDRESS, 45, SAVED_CONFIG, running=True)
-    replacements = interrupt_first_call(monkeypatch, station_state, "save_station_state")
+    replacements = interrupt_first_call(monkeypatch, app_stream, "save_station_state")
 
     assert client.post("/api/stream/stop").status_code == 200
     replacements[0].join(timeout=5)
