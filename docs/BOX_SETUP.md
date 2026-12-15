@@ -68,6 +68,30 @@ sudo nmcli connection add type ethernet ifname enp1s0 con-name pravah-camera con
 
 - [ ] Install `deploy/pravah-app.service` and enable it.
 
+### Hide the camera password from other users
+
+ffmpeg takes the camera address, password included, on its command line, so any user on the box can read it with `ps`. The app and the agent already mask it in their logs. Hide other users' processes instead of changing the recorder: `hidepid` makes `/proc/<pid>` unreadable to users who are not the process's owner or members of a group you name. `root` always sees every process.
+
+polkit decides whether `pravah` may reboot or power off the box, and its daemon runs as its own user. If it cannot see the `pravah` processes, a platform restart and the three-tap shutdown can start failing. So create a group that is allowed to see, and put the polkit user and `pravah` in it:
+
+```bash
+sudo groupadd --system procview
+sudo usermod -aG procview polkitd
+sudo usermod -aG procview pravah
+```
+
+Add this line to `/etc/fstab`, replacing any existing `proc` line, then reboot (a plain remount may leave running services with the old view):
+
+```text
+proc /proc proc defaults,hidepid=invisible,gid=procview 0 0
+```
+
+- [ ] After the reboot, a user other than `pravah` and `root` sees no `pravah` process: `sudo -u nobody ps -u pravah` prints only the header.
+- [ ] `pravah` still may reboot and power off: `sudo -u pravah busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager CanReboot` answers `s "yes"`, and the same with `CanPowerOff`.
+- [ ] `systemctl is-active pravah-app pravah-agent` still says `active` twice.
+
+This protects against other local users only. Anyone with `root` or the `procview` group still sees the password, and the camera address is still stored in `station_state.json`. Not yet tried on a real box.
+
 ### Agent and cloud identity
 
 - [ ] Register the box on the platform and create its IoT thing and certificate. One per box; never
@@ -278,6 +302,7 @@ This is the platform's work (`pravah-platform`); the messages are in `docs/MQTT_
 timeout 5 bash -c '</dev/tcp/192.168.50.10/554' && echo open
 ```
 
+- [ ] Other users cannot see the camera password in `ps` (see "Hide the camera password from other users").
 - [ ] The platform can ping the box and get a snapshot.
 - [ ] One clip is measured with the site's ground control points.
 - [ ] Reboot, then repeat the checks above.
