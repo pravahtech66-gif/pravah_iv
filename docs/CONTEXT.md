@@ -1242,6 +1242,58 @@ behave alike; keep the two in step when either changes.
   leave the box.
 - **Injected clock.** `current_time` defaults to the system clock; tests pass a fixed time.
 
+## agent/pravah_agent/services/restart_service.py
+
+- **A restart needs a readable `sentAt`**, unlike other requests, which are processed without one. Acting
+  twice on a GCP request changes nothing; acting on an old restart takes a working station down.
+- **A `sentAt` in the future is refused too** (answered 425, see below). A box clock that has drifted, or a platform clock that is
+  wrong, would otherwise let a request dated ahead stay fresh for longer than 15 s; a mistaken or forged
+  far-off date would make the request act whenever it arrived. Retained messages are not the reason: the
+  platform policy does not grant `iot:RetainPublish`, and the agent connects with `clean_start=True`, so
+  nothing queued is redelivered on connect.
+- **A box that booted less than 30 minutes ago answers 429 `restart_too_soon`** (`MINIMUM_UPTIME_BEFORE_RESTART_SECONDS`),
+  so a restart that did not fix the box cannot become a reboot loop. The age is the uptime from
+  `/proc/uptime` (`read_box_uptime_seconds`), not a boot timestamp: the box reads only the random boot id
+  elsewhere, and a wall-clock boot time moves when the clock is corrected. A box whose uptime cannot be
+  read restarts.
+- **A running package manager answers 409 `package_upgrade_running`**, because a reboot in the middle of an
+  upgrade can leave dpkg half-configured. The check (`package_manager_is_running`, injected into the
+  service) has two parts. It probes a POSIX lock (`fcntl.lockf`, shared and non-blocking) on
+  `/var/lib/dpkg/lock-frontend` and `/var/lib/dpkg/lock`: dpkg and apt take those with `F_SETLK`, and Linux
+  keeps POSIX locks and `flock` locks apart, so a `flock` probe could never see them. A file that cannot be
+  opened (the files are normally root-only, so the `pravah` user usually cannot) counts as not held. It also
+  scans `/proc` for an `apt`, `apt-get` or `dpkg` process by exact `comm`. `comm` `unattended-upgr` is not
+  enough: on Ubuntu 24.04 `unattended-upgrades.service` always runs the Python script
+  `unattended-upgrade-shutdown --wait-for-signal`, which has the same truncated `comm`, so matching it
+  would refuse every restart. For that `comm` the process counts only when `/proc/<pid>/cmdline` names the
+  script `unattended-upgrade` (the worker), after skipping a leading interpreter; an unreadable `cmdline`
+  is skipped. A machine without the files or `/proc` counts as not running.
+- **Only a future-dated `sentAt` is answered, with 425 `clock_skew`.** A request dated more than 15 s ahead of
+  the box clock cannot be a replay, since a replayed request is always older than its original time, so the
+  only explanation is that the box clock is behind, and saying so is safe. The reply carries
+  `clockSkewSeconds` (whole seconds, rounded) and the box does not reboot. It is sent from the executor like
+  the other replies, so the MQTT callback never waits on the publish. A stale `sentAt` (more than 15 s in the
+  past) stays dropped without a reply: it could be a replay or a box clock that is ahead, and replying would
+  tell a replaying sender that the box is listening. Real clock-sync reporting (`clockSynced`,
+  `clockOffsetSeconds` in the ping reply) belongs to the PR5 follow-up.
+- **The permission is asked first** (`CanReboot`), before the uptime and package manager checks, so a box
+  without the polkit rule answers 503 instead of promising a restart it cannot do. A missing rule is a
+  deterministic setup fault and must not hide behind a 30-minute 429. The order is 503, then 429, then 409.
+- **A box that power-cycles more often than every 30 minutes cannot be restarted remotely**, by design: it
+  answers 429 every time.
+- **The reply is sent, and waited for up to 5 s, before the reboot.** If it cannot be sent the box still
+  reboots: the request arrived, and a box with a failing link is one a user wants restarted.
+- **No wait for the clip in progress.** Restart is used when the box is misbehaving, and the clip cycle may
+  be what is stuck.
+
+## agent/pravah_agent/system/box_power_controller.py
+
+- **`systemctl reboot` through logind, not `sudo`:** the unit sets `NoNewPrivileges`, so `sudo` cannot work.
+- **`CanReboot` must answer `yes`.** `challenge` means a password would be asked for.
+- **The boot id is `/proc/sys/kernel/random/boot_id`,** not the boot time: `btime` moves when the clock is
+  corrected, which would look like a reboot. A machine without it, such as a developer's Mac, sends ping
+  replies without `bootId`.
+
 ## agent/pravah_agent/services/snapshot_upload_service.py
 
 - **The picture goes over HTTPS, the request over MQTT.** A full camera frame (886 KB measured on
@@ -1404,6 +1456,17 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 - **Memory is not capped.** Measure it on the box first (`systemctl status pravah-agent`,
   `Memory:`) before setting `MemoryMax`.
 
+## deploy/pravah-agent-reboot.rules
+
+- **Grants `pravah` reboot and nothing else.** It covers the case where someone else is logged in
+  (`reboot-multiple-sessions`) but not `ignore-inhibit`, so a blocking inhibitor lock still refuses the
+  reboot. A delaying lock only postpones it, so do not assume a package upgrade is protected. The rule
+  applies to every process of that user, not only the agent.
+- **That includes `pravah-app`.** The LSPIV Flask app on `127.0.0.1:5002` also runs as `pravah`
+  (`deploy/pravah-app.service`), so it, and any code that gets to run inside it, can reboot the box
+  without a password. The polkit rule cannot tell the two services apart, because it matches the user,
+  not the unit.
+
 ## deploy/pravah-app.service
 
 - **The algorithm app starts on boot and after a crash or power cut.** `WantedBy=multi-user.target` plus
@@ -1502,3 +1565,55 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   480, 720, 1440 do; 90, 300 or 420 do not). Both the box and a platform building the key use the same arithmetic.
 
 - **`results_outbox` future-dated photo slots:** a photo whose slot starts more than one interval ahead of the box clock (the clock was wrong at boot and NTP later fixed it) is listed at once, not hidden until real time catches up, so it cannot block or outlive the 500-photo cap. A slot at most one interval ahead still waits.
+
+## On-site camera view (onsite_view/ and rtsp_sequential/streaming/live_view.py)
+
+A person at the station, with no platform access, aims the camera from a phone.
+
+- **The picture comes through the box** because the camera is on a private cable. The app relays it from
+  `/api/camera/live_view`, so the camera password never leaves the app.
+- **Measurement pauses while a view is open.** The cycle stops the capture in progress, discards that clip and
+  waits. The pause lasts exactly as long as the stream, so a crashed viewer cannot leave measurement paused.
+  The camera is then only asked for one stream; `CAMERA_RELEASE_WAIT_S` gives the capture time to let go.
+- **5 pictures a second, 960 px wide** (`LIVE_VIEW_FRAMES_PER_SECOND`, `LIVE_VIEW_WIDTH_PX`): enough to aim
+  a camera, on a box that may still be measuring the previous clip.
+- **Wi-Fi turns on** when the service starts within 5 minutes of power-up, and on a press of the power button.
+  **It turns off** on Done, after 10 minutes without a visit, or 30 minutes in all.
+- **One address on every box, `http://pravah.lan/camera/calibrate`.** The box's own `dnsmasq` answers
+  for the name (`deploy/pravah-onsite-view.dnsmasq.conf`), so no domain or internet is needed; the Wi-Fi
+  name tells boxes apart. A dotted name because phone browsers may search for a bare word. Port 80, so no
+  port is typed, which is what `CAP_NET_BIND_SERVICE` is for.
+- **A separate service** (`pravah-onsite-view`), so the app keeps listening only on the box itself. The page is
+  served only while Wi-Fi is on, on the Wi-Fi address, and has no controls but Done.
+- **Three presses within 3 s shut the box down** (`PressCounter`). Presses are counted by the time the kernel
+  stamped on them, so presses made while Wi-Fi is still coming on are not lost. Two reports within 0.1 s are
+  one press, in case both button devices report it. The stamps use the monotonic clock, and recorded presses
+  stamped later than the newest one are dropped: on the wall clock a correction backwards let one tap finish
+  an old count and shut the box down. Holding is not used: the button may report no release,
+  and a long hold cuts the power anyway. There is no shutdown from the platform, because nothing remote can
+  start the box again.
+- **Both power button devices are read**, because a PC has two and either may report the press.
+  `HandlePowerKey=ignore` stops the press from shutting the box down; holding the button still cuts power.
+- **Nothing may stall for good.** A phone that stops reading is dropped after 10 s
+  (`PageRequestHandler.timeout`), a camera that sends nothing after 10 s (`LIVE_VIEW_LONGEST_SILENCE_S`),
+  `nmcli` gives up before the command is killed (`--wait 20`), and a Wi-Fi that would not turn off is retried.
+- **A Wi-Fi that keeps refusing to turn off is retried at most once a minute** (`WIFI_OFF_RETRY_SECONDS` in
+  `OnsiteViewController.stop_viewing_if_window_closed`). The first retry comes on the next loop; after that,
+  each `nmcli` call can take up to 30 s and logs an error, so retrying on every 1 s loop would keep the
+  button loop busy and fill the log. A success clears the wait.
+- **Stopping the service still tries to turn off a Wi-Fi left on** (`OnsiteViewController.stop_viewing`),
+  even when no page is being served, so a restart or stop does not leave the network up once more.
+- **The page asks whether its picture is still arriving**, because a phone browser can keep showing the last
+  frame of a stream that ended, and someone would aim the camera by it.
+- **The firewall** (`deploy/pravah-onsite-view.nft`) lets a phone reach only the page, DHCP and DNS. The box
+  forwards nothing between any ports, so a phone cannot reach the camera or the router, or browse over the SIM (only its name lookups are passed
+  on by `dnsmasq`), and
+  the forwarding that shared mode switches on does not turn the box into a router. It is loaded before the
+  service starts, so without `nftables` the Wi-Fi never comes on.
+- **The polkit rule** (`deploy/pravah-onsite-view.rules`) is granted to the user `pravah`, not to this
+  service. Every process running as `pravah` may power the box off (`login1.power-off` and
+  `power-off-multiple-sessions`) and turn any network connection on and off and share Wi-Fi
+  (`NetworkManager.network-control` and `wifi.share.protected`). That includes `pravah-agent`, which acts on
+  remote MQTT commands, and `pravah-app`. No code in `agent/` or the app powers the box off or changes a
+  network connection today; a change that adds such code there would get these permissions without any
+  further setup.

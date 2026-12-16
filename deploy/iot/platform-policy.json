@@ -14,7 +14,8 @@
         "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/snapshot/request",
         "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/gcp/apply",
         "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/camera/replace",
-        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/results/ack"
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/results/ack",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/restart/request"
       ]
     },
     {
@@ -25,7 +26,8 @@
         "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/snapshot/reply",
         "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/gcp/reply",
         "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/camera/reply",
-        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/results/report"
+        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/results/report",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topicfilter/pravah/boxes/+/restart/reply"
       ]
     },
     {
@@ -36,7 +38,8 @@
         "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/snapshot/reply",
         "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/gcp/reply",
         "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/camera/reply",
-        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/results/report"
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/results/report",
+        "arn:aws:iot:REGION:ACCOUNT_ID:topic/pravah/boxes/*/restart/reply"
       ]
     }
   ]

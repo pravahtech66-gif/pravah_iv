@@ -7,10 +7,11 @@ on `pravah/boxes/{boxId}/ping/reply`. A request that is not valid JSON, or has n
 reply. It also answers snapshot requests: it fetches the camera's latest picture from the LSPIV app
 on `127.0.0.1:5002` and uploads it to the platform (see the Snapshot section of the contract). It
 also applies GCPs the platform sends (GCP apply) and reports each measurement the app produces,
-resending it until the platform acknowledges it (Results). The topics and payloads are defined in [`docs/MQTT_CONTRACT.md`](../docs/MQTT_CONTRACT.md).
+resending it until the platform acknowledges it (Results). It reboots the box when the platform asks (Restart). The topics and payloads are defined in [`docs/MQTT_CONTRACT.md`](../docs/MQTT_CONTRACT.md).
 
 Its one dependency is `paho-mqtt` ([`requirements.txt`](requirements.txt)). It needs Python 3.10 or
-newer, which Ubuntu 22.04 and later ship.
+newer, which Ubuntu 22.04 and later ship. Restart from the platform needs Ubuntu 24.04 or later: the polkit
+in 22.04 does not read `.rules` files.
 
 ## Settings
 
@@ -55,6 +56,7 @@ install -m 600 -o pravah -g pravah <certificate> /etc/pravah/iot/certificate.pem
 install -m 600 -o pravah -g pravah <private key> /etc/pravah/iot/private.pem.key
 install -m 640 -o root -g pravah deploy/agent.env.example /etc/pravah/agent.env
 cp deploy/pravah-agent.service /etc/systemd/system/
+install -m 644 deploy/pravah-agent-reboot.rules /etc/polkit-1/rules.d/50-pravah-agent-reboot.rules
 systemctl daemon-reload
 systemctl enable --now pravah-agent
 ```
