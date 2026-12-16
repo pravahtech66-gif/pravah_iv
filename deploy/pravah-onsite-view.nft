@@ -1,0 +1,13 @@
+table inet pravah_onsite_view
+delete table inet pravah_onsite_view
+table inet pravah_onsite_view {
+    chain input {
+        type filter hook input priority filter - 5; policy accept;
+        iifname "wlo1" udp dport { 53, 67 } accept
+        iifname "wlo1" tcp dport 80 accept
+        iifname "wlo1" drop
+    }
+    chain forward {
+        type filter hook forward priority filter - 5; policy drop;
+    }
+}
