@@ -26,9 +26,24 @@ pravah/boxes/{boxId}/{feature}/{direction}
 All messages are UTF-8 JSON, camelCase, published at QoS 1. The box connects with a clean session, so
 a message sent while it was offline is not kept for it. QoS 1 can still deliver a message twice, or late
 after a reconnect, so a box ignores a snapshot or GCP request whose `sentAt` is more than 15 seconds
-old: the platform has already given up on it. A request with no readable `sentAt` is processed. A GCP
-request delivered twice is applied twice; the second changes nothing, because the same points are
-installed again. Timestamps are ISO-8601 in UTC
+old: the platform has already given up on it. It also ignores one whose `sentAt` is more than 15 seconds
+in the future, which can only mean a wrong clock on one side. Either way the box sends no reply and logs
+how far `sentAt` is from its own clock, so a box clock that is off shows in its log. A request with no
+readable `sentAt` is processed. A GCP request delivered twice is applied twice; the second changes
+nothing, because the same points are installed again.
+
+Both checks compare the platform's clock (`sentAt`) with the box's, so they are only as good as the box's
+NTP sync (see the rollout checklist in `deploy/iot/README.md`).
+
+**Recommended for the platform: publish `snapshot/request` and `gcp/apply` with an MQTT 5 message
+expiry interval of 15 seconds.** IoT Core then discards a request it has not delivered within 15 seconds,
+whatever either clock says. The box keeps the `sentAt` check as a second guard. What AWS's MQTT page
+(developer guide, "MQTT 5 supported features", Message expiry; read 2026-12-15) says: a message not sent
+to the subscribers within the interval expires and is removed; the subscriber receives the remaining
+interval; the minimum is 1 second; and a queued QoS 1 message for an offline persistent session that
+expires is not delivered when the session resumes. The box connects with a clean start, so it has no
+persistent session and IoT Core keeps nothing for it while it is offline; the expiry matters for delivery
+delays while it is connected. It has not been tested against IoT Core from this repo. Timestamps are ISO-8601 in UTC
 with a trailing `Z`, with any number of fractional-second digits (the box agent sends
 milliseconds, the platform's Java clock up to microseconds). A receiver ignores fields it does
 not use.
@@ -57,7 +72,13 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
   "requestId": "6f1c2b1e-3a4d-4f7e-9b2a-1c0d5e6f7a8b",
   "status": 200,
   "boxTime": "2026-12-04T10:15:30.410Z",
-  "bootId": "0d9f1c4e-7a2b-4c1d-9e3f-5b6a7c8d9e0f"
+  "bootId": "0d9f1c4e-7a2b-4c1d-9e3f-5b6a7c8d9e0f",
+  "cameraLive": true,
+  "previewAgeSeconds": 1.2,
+  "sensorFault": false,
+  "sensorFaultSinceEpochSeconds": null,
+  "clockSynced": true,
+  "clockOffsetSeconds": 0.25
 }
 ```
 
@@ -69,6 +90,20 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
 - `status` is always `200`. A box that is down sends nothing, and the platform reports the
   silence itself.
 - `boxTime` is the box's own clock when it handled the request.
+- `cameraLive` is true when the box has a fresh camera picture, the test the snapshot and GCP apply
+  calls use (`camera_not_live` otherwise). `previewAgeSeconds` is the age of that picture in seconds,
+  or `null` when the box has no picture. If the local app does not answer the box within 1 second,
+  `cameraLive` and `previewAgeSeconds` are `null` (unknown), not false.
+- `sensorFault` is true while the water level sensor's scheduled read is failing; the box then keeps
+  using its last good reading. `sensorFaultSinceEpochSeconds` is the Unix time (seconds) of the first
+  failed read of this fault, and `null` when there is no fault. Both are `null` when the local app
+  does not answer.
+- `clockSynced` (bool) says whether the box clock is NTP-synchronised, and `clockOffsetSeconds` is how
+  far it is from NTP time in seconds (positive means the box clock is fast). Either is `null` when the
+  box cannot check its clock, and `clockOffsetSeconds` is `null` when only the sync state is known. The
+  box reads the clock state at most once a minute.
+- The six fields above are additions: a platform must treat an absent field as unknown, as a box
+  running older software sends the first three fields only.
 - A request without a `requestId`, or that is not valid JSON, gets no reply.
 
 ### Platform HTTP endpoints
@@ -159,11 +194,12 @@ Topic: `pravah/boxes/{boxId}/snapshot/reply`. Sent only when the box cannot uplo
 need not wait out the timeout.
 
 ```json
-{ "requestId": "0b9f6f0e-7a0c-4d57-a8a5-2f3a6f4d9c11", "status": 503, "reason": "the camera has no recent frame" }
+{ "requestId": "0b9f6f0e-7a0c-4d57-a8a5-2f3a6f4d9c11", "status": 503, "reason": "the camera has no recent frame", "code": "camera_not_live" }
 ```
 
 `status` is 503 when the camera has no recent frame, 502 when the upload failed, and 500 for
-anything else.
+anything else. `code` is one of the [rejection codes](#rejection-codes) and is present only when one
+applies: `camera_not_live` or `frame_unreadable` with a 503.
 
 ### Platform HTTP endpoint
 
@@ -211,9 +247,10 @@ Topic: `pravah/boxes/{boxId}/gcp/apply`
 - `gcps.world` is in metres, relative to the GCP chosen as the origin, so the origin is `[0, 0, 0]`.
   `gcps.pixels` and `gcps.world` have the same length, at least 4, and each world point has 3
   numbers. `lensPosition` is the camera's position in the same frame, in metres.
-- `waterSurfaceElevation` is the water surface's height in the same frame, in metres. It is both
-  the survey level and the level used for the measurement. A box sensor's reading is not used by
-  this flow.
+- `waterSurfaceElevation` is the water surface's height in the same frame, in metres. It is the
+  survey level (the water level when the GCPs were marked) and stays so. It is also the level used
+  for the measurement until the box's water-level sensor, if it has one turned on, gives a reading:
+  from then on each clip is measured with the latest sensor reading (read every 30 minutes).
 - `aoiCorners` has exactly 4 points.
 - A request that is not valid JSON, or has no `requestId`, gets no reply.
 
@@ -225,15 +262,35 @@ Topic: `pravah/boxes/{boxId}/gcp/reply`
 { "requestId": "5d1c6c0e-1d2f-4a4e-9f0b-7a3c1e2b9d40", "status": 200, "reason": "applied" }
 ```
 
-| `status` | Meaning |
-|---|---|
-| 200 | Saved. Processing is running with the new settings from the next clip. |
-| 400 | The request is invalid. `reason` says which field. |
-| 404 | The box no longer holds `snapshotId` (it keeps the last 5). Take a new snapshot. |
-| 503 | The box has no camera address or clip length saved, or cannot start processing. |
-| 500 | Anything else. |
+| `status` | `code` | Meaning |
+|---|---|---|
+| 200 | | Saved. Processing is running with the new settings from the next clip. |
+| 400 | | The request is invalid. `reason` says which field. |
+| 404 | `snapshot_expired` | The box no longer holds `snapshotId` (it keeps the last 5). Take a new snapshot. |
+| 503 | `camera_not_live` | The camera is not live. Nothing was changed. |
+| 503 | `no_station_setup` | The box is stopped and has no camera address saved. Nothing was changed. |
+| 503 | | The session is stopping, stopped while applying, or already starting; ffmpeg is missing; or processing could not start. Nothing was changed. Try again. |
+| 500 | | Anything else. |
 
-`reason` is for logs and support, not for users.
+`reason` is for logs and support, not for users. `code` is present only when one of the
+[rejection codes](#rejection-codes) applies.
+
+The box checks the camera first, after the request's fields are validated and before anything is
+changed. **An apply on a stopped box whose camera is live starts processing** with the new settings
+(and the camera address and clip length saved on the box). An apply on a box whose camera is not
+live changes nothing and starts nothing, whether processing was running or not.
+
+### Rejection codes
+
+One fixed list, shared by `snapshot/reply` and `gcp/reply`. A reply carries `code` only when one of
+these applies; the console must also handle a reply without one.
+
+| `code` | Sent with | Meaning | The console shows |
+|---|---|---|---|
+| `camera_not_live` | snapshot 503, GCP 503 | The camera's latest frame is more than 5 seconds old: the camera or its network is down, or the box's recorder is not running (for example it was stopped before a reboot, or never set up locally). The box does not try to bring the camera up. | "The camera is not live" |
+| `frame_unreadable` | snapshot 503 | The camera is live but its latest frame could not be read. Rare; asking again usually works. | A retry message |
+| `snapshot_expired` | GCP 404 | The box no longer holds the snapshot the points were marked on. | "Take a new snapshot" |
+| `no_station_setup` | GCP 503 | The box is stopped and has never been set up with a camera address. | "The box has not been set up" |
 
 ### Platform HTTP endpoint
 
@@ -376,6 +433,12 @@ Topic: `pravah/boxes/{boxId}/results/report`
 }
 ```
 
+A `timed_out` report adds `"timeoutSeconds": 300`.
+
+Every report also carries `"clockSynced": true` and `"clockOffsetSeconds": 0.25`, the box clock's
+state when the report was published. A report queued while the water level sensor read is failing adds
+`"waterLevelSensorFault": true`; the field is absent otherwise.
+
 - `arrowPhotoKey` is present only for a measured clip (`status` `ok`) that has a velocity-vector picture, on a box
   whose photo store is set up. It is the full object path of that picture as stored, to be used as it is. The picture
   belongs to the **interval**, not to the result: the box keeps one picture per interval slot, named
@@ -408,9 +471,21 @@ Topic: `pravah/boxes/{boxId}/results/report`
   went back to the previous GCPs and reference picture; `fitnessReasons` holds the failure text,
   the speeds are `null`, and `waterSurfaceElevation` is the previous set's. The platform should tell
   the user the new points do not work. The apply call itself was already answered 200.
+  `timed_out` means the algorithm did not finish on a clip within the box's time limit, so that clip
+  has no measurement; the box carries on with the next clip and keeps the current GCPs. The speeds
+  and fitness fields are `null`, and `timeoutSeconds` (only on this status) is the limit in seconds
+  (5 × the clip length, at least 120).
+- `clockSynced` and `clockOffsetSeconds` mean the same as in the ping reply and are read when the box
+  publishes the report, which for a report sent again later is not when it was measured. They say
+  whether `measuredAt` can be trusted; `null` means the box could not check. A box running older
+  software omits them.
+- `waterLevelSensorFault: true` means the clip was queued while the sensor read was failing, so `waterSurfaceElevation` may be the last good reading, not a current one. Absent means no
+  fault.
 - Speeds are surface speeds in metres per second. `fitnessStatus` is `ok`, `low_confidence` or
   `invalid`, and `fitnessScore` and `fitnessReasons` explain it. Any of the three may be `null`
   when the fitness check could not run.
+- `waterSurfaceElevation` is the level the clip was measured with: the latest sensor reading when the
+  box has a sensor turned on, otherwise the level given with the GCPs or in the local UI.
 - Clips that fail the integrity check produce no result and no report.
 - Discharge is not reported yet.
 

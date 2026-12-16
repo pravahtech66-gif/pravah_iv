@@ -24,6 +24,7 @@ def environment(monkeypatch, tmp_path):
     monkeypatch.setattr(app_stream, "SNAPSHOT_DIR", snapshot_dir)
     monkeypatch.setattr(app_stream, "GCP_REFERENCE_PATH", tmp_path / "gcp_reference.jpg")
     monkeypatch.setattr(app_stream, "_check_ffmpeg", lambda: True)
+    monkeypatch.setattr(app_stream, "_preview_is_fresh", lambda: True)
     launches = []
 
     def record_launch(rtsp_url, batch_duration_s, config, *rest, gcp_candidate=None):

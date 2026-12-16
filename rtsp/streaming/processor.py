@@ -13,8 +13,11 @@ from streaming.clip_fitness import assess_clip_fitness
 from streaming.clip_manifest import write_clip_manifest
 from streaming.video_files import _cleanup_file
 from streaming.results_outbox import queue_result_for_report
-from streaming.gcp_candidate import confirm_gcp_candidate, reject_gcp_candidate
+from streaming.gcp_candidate import confirm_gcp_candidate, is_gcp_geometry_failure, reject_gcp_candidate
+from streaming.water_level_sensor import apply_latest_water_level
 from piv import run_pipeline
+
+PIPELINE_TIMEOUT_MINIMUM_SECONDS = 120
 
 
 def _assess_fitness_or_none(clip_path, config):
@@ -57,6 +60,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
         try:
             if config is None:
                 continue
+            apply_latest_water_level(config, batch_idx)
 
             integrity = check_clip_integrity(batch_path, duration_s)
             if not integrity.passed:
@@ -103,7 +107,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                 job_id = f"stream_b{batch_idx}"
 
                 with session_lock:
-                    _timeout = max(120, session["batch_duration_s"] * 5)
+                    _timeout = max(PIPELINE_TIMEOUT_MINIMUM_SECONDS, session["batch_duration_s"] * 5)
                 _result_box = [None, None]
 
                 def _run_pipeline():
@@ -119,8 +123,14 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                 if worker.is_alive():
                     _slog(f"Batch {batch_idx}: pipeline TIMED OUT after {_timeout}s — skipping")
                     job_state["cancel"] = True
+                    _queue_result_for_report_or_log(
+                        {"batch": batch_idx, "ts": time.time(), "report_status": "timed_out",
+                         "timeout_seconds": _timeout},
+                        config,
+                    )
                 elif _result_box[1] is not None:
-                    pipeline_failure_text = str(_result_box[1]) or type(_result_box[1]).__name__
+                    if is_gcp_geometry_failure(_result_box[1]):
+                        pipeline_failure_text = str(_result_box[1])
                     raise _result_box[1]
                 else:
                     summary = _result_box[0]
@@ -137,7 +147,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     with session_lock:
                         session["results"].append(result)
                     _queue_result_for_report_or_log(result, config)
-                    confirm_gcp_candidate(gcp_candidate_id)
+                    confirm_gcp_candidate(gcp_candidate_id, stop_event)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")
 
             audit_mp4 = audit_dir / f"vid_{batch_idx + 1}.mp4" if audit_dir else None
@@ -149,7 +159,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
         except Exception as e:
             _slog(f"Batch {batch_idx}: pipeline error — {e}")
             if pipeline_failure_text is not None and reject_gcp_candidate(
-                gcp_candidate_id, batch_idx, pipeline_failure_text
+                gcp_candidate_id, batch_idx, pipeline_failure_text, stop_event
             ):
                 _slog(f"Batch {batch_idx}: the new GCPs failed; the previous GCPs are back in use")
         finally:

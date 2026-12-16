@@ -55,6 +55,10 @@ export function buildSensorConfig() {
 }
 
 fetch('/api/sensor/config').then(r => r.ok ? r.json() : {}).then(cfg => {
+  if (cfg._enabled === true && document.getElementById('rtspUrl')) {
+    document.getElementById('sensorToggle').setAttribute('aria-checked', 'true');
+    document.getElementById('sensorPanel').classList.add('open');
+  }
   if (cfg.protocol) {
     document.getElementById('sProtocol').value = cfg.protocol || 'modbus_rtu';
     onProtocolChange();
@@ -69,3 +73,20 @@ fetch('/api/sensor/config').then(r => r.ok ? r.json() : {}).then(cfg => {
     if (cfg.unit)        document.getElementById('sUnit').value    = cfg.unit;
   }
 }).catch(() => {});
+
+const SENSOR_FAULT_POLL_INTERVAL_MS = 10000;
+
+export async function pollSensorFault() {
+  const banner = document.getElementById('sensorFaultBanner');
+  if (!banner) return;
+  try {
+    const res = await fetch('/api/box/state');
+    const data = await res.json();
+    banner.hidden = data.sensorFault !== true;
+  } catch {}
+}
+
+if (document.getElementById('sensorFaultBanner')) {
+  pollSensorFault();
+  setInterval(pollSensorFault, SENSOR_FAULT_POLL_INTERVAL_MS);
+}

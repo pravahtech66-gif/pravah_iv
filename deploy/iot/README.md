@@ -110,3 +110,16 @@ curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/b
    too, run `systemctl daemon-reload` and restart `pravah-app`.
 5. In the IoT Core **MQTT test client**, subscribe to `pravah/boxes/<thing name>/#` and confirm the
    box answers a ping before testing the other messages.
+5. Keep the box clock synced all the time. The 15-second request check and every result's
+   `measuredAt` depend on it, and a PC clock drifts a few seconds a day (a dead backup battery or a
+   long power cut can reset it entirely). Install and enable chrony, which corrects drift gradually,
+   without jumps that could disturb clip timing, and catches up right after a reboot:
+   ```
+   sudo apt install chrony && sudo systemctl enable --now chrony
+   ```
+   Or, if chrony is not wanted, confirm that `systemd-timesyncd` is active
+   (`systemctl is-active systemd-timesyncd`). Do not add a periodic "reset the time" job instead.
+6. Check that the clock is synced: `chronyc tracking` shows `Leap status : Normal` and a `System time`
+   offset well under a second, or `timedatectl show -p NTPSynchronized` prints `NTPSynchronized=yes`.
+   The agent runs the same check every hour and logs a warning when the clock is not synced or is
+   more than 5 seconds off (`journalctl -u pravah-agent | grep clock`).

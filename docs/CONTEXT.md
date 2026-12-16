@@ -8,6 +8,13 @@ names, not line numbers (lines move; names don't).
 
 ## rtsp/app_stream.py
 
+- **`GET /api/box/state`** (`api_box_state`) answers `cameraLive` (the preview picture is fresh, the
+  same test the snapshot and apply routes use, but computed from the one file age the reply reports, so
+  `cameraLive` and `previewAgeSeconds` cannot disagree near `PREVIEW_FRESH_S`), `previewAgeSeconds` (`null` when
+  there is no preview file), `sensorFault` and `sensorFaultSinceEpochSeconds`. It takes no lock and
+  reads only a file time and a flag, so it answers while a session starts or stops. The box agent
+  reads it for `ping/reply`; the box screen reads it for the sensor banner.
+
 Flask app, HTTP routes and worker-thread wiring only — engine logic lives in `streaming/` and
 `piv/`. Entry point unchanged: `python app_stream.py` → `localhost:5002`.
 
@@ -34,10 +41,10 @@ Flask app, HTTP routes and worker-thread wiring only — engine logic lives in `
 
 ### Known issues (PIV-CONSISTENCY, from `fix/piv-consistency-prep`, unmerged)
 
-- **[A3]** The sensor is read **once**, at session start, and `h_a` is frozen into
-  `_pipeline_config` for the whole session (which can run for hours). Water-level drift within a
-  session is not tracked; re-reading per batch would need to happen in
-  `streaming/processor.py` instead.
+- **[A3, fixed for stream mode]** The sensor used to be read once, at session start, with `h_a`
+  frozen for the whole session. Stream mode now reads it every 30 minutes in the background
+  (`streaming/water_level_sensor.py`) and the processor sets `h_a` per clip. Static mode still
+  reads it once per run.
 - **[A10]** `api_stream_config` sets `_drop_current_batch = True`, but nothing reads that key, and
   `warn_duration_changed` is never set — so the dashboard's "current batch dropped and restarted"
   message is currently unreachable. The recorder simply picks up the new duration at its next loop
@@ -46,7 +53,66 @@ Flask app, HTTP routes and worker-thread wiring only — engine logic lives in `
 
 ---
 
+### `api_stream_start`
+
+- **A sensor setting that cannot be saved does not stop Start.** `save_sensor_enabled_setting` raises
+  `OSError` when `/var/lib/pravah` (or `PRAVAH_STATE_DIR`) is missing or unwritable; the route logs it
+  once with `_slog` and starts the session anyway, using the sensor read or the manual `h_a`.
+  `tests/api/test_sensor_settings_unwritable.py` pins it.
+
+- **Sensor settings are saved on the box, then read through `water_level_sensor`.** When the Start
+  request carries `sensor_enabled`, the route saves it (and, when on, the request's `sensor_config`)
+  to `sensor_config.json` under `_enabled`, so the background reader uses it every 30 minutes and it
+  survives a reboot. The local UI never posts to `/api/sensor/config`, so the Start request is the only
+  way the UI's sensor settings reach the box. A request without `sensor_enabled` (an API client)
+  leaves the saved setting as it is. The route then takes one reading at once through
+  `read_water_level_sensor_now`, the only function that reads the sensor, so `sensor_fallback` still
+  says at start whether the read failed, and `h_a` saved in `station_state.json` is the sensor's.
+- **Nothing about the sensor changes unless the launch is claimed.** The route takes the launch claim
+  (`_claimed_session_launch`) first, then saves the sensor setting, takes the reading (or clears it)
+  and starts the session inside it, so a refused Start (409) leaves the saved setting and the latest
+  reading as they were. The sensor read therefore happens while the claim is held; an apply on a
+  stopped box during that read gets 503 "already starting".
+- **A failed read at Start clears the latest reading** (`clear_latest_water_level_reading`). The route
+  then reports the fallback to the manual `h_a`, and the clips agree with it: they use the manual
+  level until the next successful background read, not a reading kept from before the Start. A failed
+  background read does not clear it; there is still no age limit on a reading (owner's decision).
+- **`_launch_session` claims the launch atomically.** `_session_launch_lock` is taken without waiting
+  and the status is checked under `session_lock`; a second launch while one is in progress, or while a
+  session is running or stopping, raises `SessionAlreadyRunningError` at once instead of starting a
+  second recorder and processor. The local Start answers it with its existing 409 "Session already
+  running"; a GCP apply on a stopped box answers 503 "the session is already starting; try again".
+  The work itself is in `_start_claimed_session`. No new session status was added, so the dashboard
+  and `api_stream_stop` see the same states as before.
+- **`SessionStateNotSavedError`** (an `OSError`) is raised by `_start_claimed_session` when the threads
+  are already running but `station_state.json` could not be written. The local Start lets it become a
+  500, as an `OSError` did before; a GCP apply answers 500 and leaves the new session and its picture
+  as they are (see `_apply_pipeline_config` below).
+
+### `api_sensor_config_save` and `api_sensor_test`
+
+- **A save that fails with `OSError` answers JSON 500** (`error`: "Sensor settings could not be saved: ..."),
+  not the HTML error page the UI cannot parse.
+- **Saving sensor settings keeps the saved `_enabled`** when the posted settings do not carry it, so
+  editing the settings never turns the 30-minute reader off by accident. The read, merge and write
+  happen in `water_level_sensor.save_sensor_settings_keeping_enabled`, under `sensor_settings_lock`,
+  written atomically. The route passes its own `SENSOR_CONFIG_PATH`, the name tests patch.
+- **`api_sensor_test` reads under `water_level_sensor.sensor_read_lock`**, so a test read and a
+  background read never use the serial port at the same time.
+
 ### `api_stream_stop`
+
+- **Stopping is one step under `session_lock`:** set `stopping`, set the stop event and save
+  `running: false` from the session's own settings (camera address, clip length, config and GCP
+  candidate). The old route did a load-modify-write of `station_state.json` (`mark_station_stopped`)
+  outside the lock, so a GCP rejection landing in between was overwritten with the config it had just
+  replaced. The stop event is now set before a manual recording is stopped; that is safe because the
+  manual recording uses the always-on camera recorder, which the stop event does not stop.
+  `station_state.mark_station_stopped` is no longer called by the app but is kept: its tests pin it.
+- **A failed save still stops.** If `station_state.json` cannot be written, the session is already
+  `stopping` and its stop event set, so Stop still stops a manual recording and answers 500
+  `{"ok": false}` saying the stop was not saved. The file may still say `running: true`, so the box
+  would start again after a reboot; the 500 tells the caller to retry.
 
 - Reads `session.get("is_recording", False)`. The key only exists once a manual recording has run,
   so indexing it made Stop return HTTP 500 and left the session stuck in `stopping` with the
@@ -110,6 +176,9 @@ to `rtsp://localhost:8554/test` without a physical camera.
 
 ## rtsp/static_mode.py
 
+- **The one-off sensor read takes `water_level_sensor.sensor_read_lock`**, so it cannot use the serial
+  port at the same time as the stream mode's background reader.
+
 Static (single-shot) counterpart to the live RTSP stream mode: upload a pre-recorded video, mark
 GCPs, run quasi-v2 once. Exposed as a Flask Blueprint so it shares the host app's port (no separate
 process/port 5001). Ported from `one_click_calculation/app.py`. There is no pipeline upload —
@@ -137,6 +206,16 @@ feature.
 ---
 
 ## rtsp/streaming/config.py
+
+- **`SENSOR_CONFIG_PATH` is `/var/lib/pravah/sensor_config.json`** (`SENSOR_SETTINGS_DIR`, overridable
+  with `PRAVAH_STATE_DIR`, which a developer's machine needs because it cannot write to `/var/lib`). It
+  used to be `rtsp/sensor_config.json`, a git-tracked file the box rewrote, so a box showed a local
+  change and a `git pull` could be refused or overwrite the settings. That file is now
+  `LEGACY_SENSOR_CONFIG_PATH`: it stays in git, is read once for the migration and is never written.
+  Deploy note: create `/var/lib/pravah` owned by the user the LSPIV app runs as (it is created on the
+  first save if its parent is writable, which `/var/lib` is not for an ordinary user). The first start
+  after the update copies the old file's settings across (`water_level_sensor.migrate_legacy_sensor_settings`);
+  after that the old file can be deleted in a later change.
 
 Shared configuration, path constants, and one-time environment setup for the `streaming` package.
 
@@ -228,8 +307,17 @@ that fail the quick integrity check, and queues clean batches for the pipeline p
 Pipeline processor thread: works through the clip queue oldest-first, running integrity → fitness
 → PIV for each queued batch.
 
-- Pipeline timeout is `5 × batch_duration_s` (minimum 120 s): "PIV is CPU-heavy but should finish
-  well within this window; if it doesn't, something is stuck."
+- Pipeline timeout is `5 × batch_duration_s` (minimum `PIPELINE_TIMEOUT_MINIMUM_SECONDS = 120`):
+  "PIV is CPU-heavy but should finish well within this window; if it doesn't, something is stuck."
+  The minimum is a named constant so a test can shorten it.
+- **A timeout is reported to the platform** through the results outbox, as a `timed_out` report with
+  the batch index, the time and `timeoutSeconds`, so it survives a reboot or lost link like any
+  result. It is not added to `session["results"]` (the local dashboard lists measurements), and it
+  neither confirms nor rejects a GCP candidate.
+- **`h_a` is set per clip from the latest sensor reading** (`apply_latest_water_level`), on the clip's
+  own copy of the config, after the copy is taken under `session_lock`. Only `h_a` changes;
+  `gcps.z_0` and `gcps.h_ref` are the level when the GCPs were marked. Without a reading (no sensor,
+  sensor off, or no successful read yet) the config's own `h_a` is used.
 - Fitness-check failures are swallowed (`_assess_fitness_or_none`): if the fitness check throws,
   PIV still runs, just without a fitness verdict — a broken fitness check must never block
   measurement.
@@ -463,7 +551,10 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
   the sent picture can be scaled back to the stored frame.
 - **Width limits 320 to 8192** (`SNAPSHOT_MIN_WIDTH_PX`, `SNAPSHOT_MAX_WIDTH_PX`) reject nonsense
   from the platform with a 400 instead of producing a tiny or enormous picture.
-- **A stale or unreadable preview is a 503**, as in `api_stream_snapshot`. The preview file is
+- **A stale or unreadable preview is a 503**, as in `api_stream_snapshot`. The capture route adds a
+  `code`: `camera_not_live` for a stale preview, `frame_unreadable` for `SnapshotUnavailableError`
+  (fresh but unreadable). The second is not `camera_not_live` because the camera is live; telling the
+  user otherwise would send them to check a working camera. The preview file is
   rewritten by ffmpeg about once a second, so a read can rarely catch it half written; the caller
   asks again.
 
@@ -484,8 +575,8 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **It contains the camera password** inside `rtsp_url`. That is how the local UI already uses it
   (the URL is typed there), and the box is a locked-down single-purpose machine; do not copy
   `recordings/` off the box or into a bug report.
-- **Not saved:** the sensor settings. A resumed session uses the saved `h_a`, which was already
-  overwritten from the sensor when the session first started.
+- **Not saved here:** the sensor settings. They live in `sensor_config.json`; a resumed session gets
+  sensor-based `h_a` per clip from the background reader, like any session.
 
 ## rtsp/streaming/gcp_apply.py
 
@@ -498,7 +589,10 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
   to 2 decimals, as the UI does. A picture whose shape differs from the stored frame by more than 1
   percent is refused: it would mean the user marked a different frame.
 - **`water_surface_elevation` is used for `z_0`, `h_ref` and `h_a`**, as the local UI does with its
-  manual water level. The sensor path is not used by this flow.
+  manual water level. When the box's sensor is on, the processor replaces `h_a` per clip with the
+  latest reading; `z_0` and `h_ref` stay as given.
+- **`GcpApplyError.rejection_code`** carries one of `streaming/rejection_codes.py`'s codes when the
+  console must tell the rejection apart (`snapshot_expired` for both 404s here).
 - **`snapshot_id` must be 32 lowercase hex characters** before it is turned into a file name, so a
   crafted id cannot read another path.
 - **Everything is validated before anything is changed** (reference image, saved state, running
@@ -506,6 +600,10 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 
 ## rtsp/streaming/results_outbox.py
 
+- **`waterLevelSensorFault: true` is added to a report queued while the water level sensor is faulty**
+  (`water_level_sensor.sensor_fault_since_epoch_seconds`), and is absent otherwise. It is decided when
+  the result is queued, so a report resent after the sensor recovers still says it was measured with a
+  stale level.
 - **A directory of one JSON file per result** (`recordings/results_outbox/{resultId}.json`), written
   atomically, deleted on acknowledgement. Files, not memory, so a result survives a restart and a long
   offline period.
@@ -514,6 +612,8 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **`camera_moved`** is reported when the fitness check judged the clip `invalid`: the processor already
   skips PIV then and records null speeds. Clips rejected by the integrity check produce no result and
   nothing is reported, as before.
+- **`timeoutSeconds` is added only to `timed_out` reports** (when the result has `timeout_seconds`), so
+  every other report keeps its shape.
 - **Written by `processor._queue_result_for_report_or_log`**, which logs and continues if the disk write
   fails: a full disk must not stop measurements being taken.
 - **No discharge yet.** `Q_m3s` is computed only when the config has a `transect`, which no screen
@@ -521,6 +621,26 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 
 ## rtsp/streaming/gcp_candidate.py
 
+- **Only geometry failures reject a candidate** (`is_gcp_geometry_failure`, called by
+  `processor._processor_thread`). `piv/errors.py` defines `GcpGeometryError`, a `RuntimeError` subclass
+  that `piv/pipeline.py` raises, with the same messages as before, at exactly seven sites: the GCP count
+  and dimension checks, "ERROR building CameraConfig", "ERROR setting lens position", "ERROR setting AOI
+  corners" and "ERROR in frames.project()". The classifier is `isinstance(failure, GcpGeometryError)`, so
+  rewording a message cannot silently stop a rejection. Being a `RuntimeError`, it is handled everywhere
+  else exactly as before, and no number the pipeline computes changes. Everything else leaves the trial
+  open for the next clip: a timeout (already handled before this check), "Job cancelled", unreadable or
+  missing video, decode and PIV errors ("ERROR in video.get_frames()", "ERROR in frames.get_piv()"), "No
+  valid velocity vectors survived filtering" (a blurry or motionless clip) and non-`RuntimeError`
+  exceptions raised outside the fit steps. A `MemoryError` inside `frames.project()` is caught there and
+  re-raised as `GcpGeometryError("ERROR in frames.project(): ...")`; the classifier looks at the error's
+  `__context__` and does not reject when it is a `MemoryError` or `OSError`, because an out-of-memory or
+  disk fault on one clip says nothing about the GCPs. A `MemoryError` raised anywhere else also leaves the
+  trial open. Risk accepted by the owner: a bad set that fails some other
+  way (for example a fit that succeeds but yields no vectors on every clip) never rejects. The tests
+  `test_every_geometry_failure_in_the_pipeline_raises_the_geometry_error` and
+  `test_only_geometry_failures_raise_the_geometry_error_in_the_pipeline` fail if one of the seven raise
+  sites stops using the class or another raise starts using it. They do not catch a raise site that no
+  longer runs on the fit path, or a new geometry failure raised as a plain `RuntimeError`.
 - **A newly applied GCP set is a candidate until one clip is measured with it.** The apply reply means
   "read, validated and installed", not "the algorithm accepts it": the camera fit runs inside
   `piv.run_pipeline`, on the next clip, minutes later. So the previous config and reference picture are
@@ -528,13 +648,26 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
   previous ones back and queues a `gcp_rejected` report. A successful measurement confirms the
   candidate and drops the fallback.
 - **Only an exception from `run_pipeline` rejects.** `camera_moved` (fitness invalid) and the
-  pipeline timeout do not: the first is the camera, not the GCPs, and the second may be load.
+  pipeline timeout do not: the first is the camera, not the GCPs, and the second may be load. (A
+  timeout is reported as `timed_out`; see `processor.py`.) Which exceptions should count is an open
+  decision: `docs/PR5_FOLLOWUP_PROPOSALS.md`.
 - **Each candidate has an id and the processor acts only on the id it started the clip with**, so a
   clip that began before a new apply cannot confirm or reject the newer candidate.
 - **Applying again before proof keeps the last proven config as the fallback**, not the unproven one.
   The previous reference picture is copied only when a fresh candidate begins, for the same reason.
 - **The candidate is stored in `station_state.json`**, so a reboot between apply and the first clip
   still knows what to fall back to.
+- **`confirm_gcp_candidate` and `reject_gcp_candidate` decide and save inside `session_lock`**, and save
+  `running: false` only when the session is `stopping` or `stopped`. Any other status saves
+  `running: true`, including `error`, which the batch recorder sets after too many failed recordings
+  without setting the stop event; such a box was not stopped by anyone, so it must still resume after
+  a reboot. Without
+  this a Stop pressed while the trial clip was being measured had its `running: false` overwritten, and
+  the box started again on the next reboot. When stopped, the outcome is still recorded: the candidate
+  is cleared, and a rejection still restores the previous config and reference picture and queues the
+  `gcp_rejected` report.
+- **The processor passes its `stop_event`** (`session_stop_event`); a clip from a session that is no
+  longer the current one changes nothing. Callers that pass none skip that check.
 - **Settling after Stop keeps the station stopped.** A clip that finishes after Stop still confirms or rejects its
   candidate, and the state is saved with `running: false` when the session is stopping or stopped. The save happens
   under `session_lock`, and in `rtsp_sequential/` every other writer of the state file (start, Stop, clip-length change,
@@ -550,15 +683,107 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **`_launch_session` is the old body of `api_stream_start`, moved unchanged** so the local route, the
   remote GCP apply and the boot resume start a session the same way. It also writes
   `station_state.json`.
+- **`api_stream_gcps_apply` checks the camera first** (`_preview_is_fresh`), after the body is
+  validated and before `_apply_pipeline_config` changes anything, and answers 503 `camera_not_live`.
+  Validation runs first so a malformed request still says which field is wrong. The check applies to a
+  running and a stopped box alike; the box never starts the camera recorder for an apply. A stopped
+  box whose camera is live still starts processing, by design.
 - **`_apply_pipeline_config` order:** check that processing can run (camera address saved, ffmpeg
   present, not mid-stop) first, then install the reference image, then swap the config or start. A
   running session's config is replaced under `session_lock`; the processor reads it per clip, so a clip
   already being processed finishes with the old one.
+- **The running branch checks the session again under `session_lock`, installs the new reference picture,
+  replaces the config and writes `station_state.json`, all in that one lock hold.** A processor
+  rejection of the previous candidate (which also takes `session_lock`) therefore runs wholly before or
+  wholly after; after, its candidate id no longer matches and it changes nothing, so it cannot put the
+  previous picture over the new one. `_install_gcp_reference` writes `gcp_reference.install.tmp` and
+  the fallback restore in `gcp_candidate.py` writes `gcp_reference.fallback.tmp`, so the two never share
+  a temporary file. Without it a Stop between the first status read and
+  the state write had its `running: false` overwritten by `running: true`, and the box started again
+  on the next reboot. "Same session" is the identity of `_stop_event`, which every launch creates anew.
+  If the session stopped or was replaced, the apply answers 503 "the session stopped; try again" and
+  saves nothing.
+- **The stopped branch first drops the stopped session's GCP candidate from memory, under
+  `session_lock`**, before it touches either reference picture. The processor of a stopped session can
+  still be finishing a clip; without this, a failing trial on that clip could run
+  `reject_gcp_candidate` between the install and the new launch and copy the old picture over the new
+  one. With the candidate gone, that reject finds nothing and changes nothing. The candidate is not
+  lost: the apply carries the saved one forward into the new session, and if the apply fails the saved
+  `station_state.json` still holds it for the next start.
+- **Any exception after the backup puts back the reference pictures this apply changed, until the
+  session has switched** (`_read_gcp_reference_files` before, `_restore_gcp_reference_files_or_log` on
+  failure): of `gcp_reference.jpg` and `gcp_reference_previous.jpg`, only those the apply was about to
+  write (`reference_paths_changed_by_apply`) return to their bytes from before the apply, or are
+  removed if they did not exist. A file the apply never wrote is left alone, so the restore cannot undo
+  a reject that changed it in the meantime. So a 503 (session stopped, launch already in progress, could not
+  start), a 404 from the copy or an unexpected error changes nothing on the box. The original exception
+  is re-raised; a restore that fails is logged with `_slog` and never replaces it.
+- **Once the session runs with the new config, nothing is restored.** If `station_state.json` cannot be
+  written after the running config was swapped, or after a stopped box's new session started
+  (`SessionStateNotSavedError`), the apply answers 500 saying the settings are in use but not saved.
+  Putting the old picture back under the new config would make the camera-moved check compare clips
+  against the wrong frame.
+- **Applies are serialised** (`_gcp_apply_lock`, held across `_apply_pipeline_config`). A QoS 1 request
+  delivered twice, or two HTTP callers, cannot interleave their reference-picture backups and
+  restores; the second apply sees the session the first one started and goes down the running
+  branch.
+- **Rejection codes** (`streaming/rejection_codes.py`): the JSON error body carries `code` only when one
+  applies, so other errors keep their old shape.
 - **`_resume_saved_session` runs only from `__main__`**, before the server starts, so importing the
   module (tests) never starts a session.
 - **`tests/conftest.py::isolate_station_files`** points the state file and the outbox at a temporary
   directory for every test, so no test writes `running: true` where a developer's next app start would
   resume it.
+
+## rtsp/streaming/rejection_codes.py
+
+The fixed list of machine-readable codes the console uses to tell rejections apart:
+`camera_not_live`, `frame_unreadable`, `snapshot_expired`, `no_station_setup`. The agent keeps the
+same list (`local_app_client.KNOWN_REJECTION_CODES`); add a code to both and to
+`docs/MQTT_CONTRACT.md` together.
+
+## rtsp/streaming/water_level_sensor.py
+
+- **`migrate_legacy_sensor_settings` runs once at start-up in `__main__`**, before the reader starts.
+  It copies the legacy file's settings to the new path only when the new file is absent and the legacy
+  one exists; an existing new file is never overwritten. A failed copy is logged and the box starts with
+  no sensor settings (sensor off), as on a new box. `_write_sensor_settings_atomically` creates the
+  directory, so the first save works without a prior mkdir.
+- **A sensor fault is a flag beside the last good reading, not a replacement for it.** A failed read
+  (`read_water_level_sensor_now`, from the 30-minute reader or the Start route) calls `_mark_sensor_fault`,
+  which records the time of the first failure (`sensor_fault_since_epoch_seconds`) and logs once; a
+  further failure keeps that time and does not log again, so a dead sensor does not write a line every
+  30 minutes. The next successful read, or the sensor being turned off, clears the flag
+  (`_clear_sensor_fault`, logged once). The last good reading keeps being used and is never expired
+  (owner's decision); the flag only tells the people looking after the box that it is going stale. The
+  fault is exposed through `GET /api/box/state` (the box agent's `ping/reply`, and the box screen's
+  banner) and as `waterLevelSensorFault: true` on results queued while it lasts
+  (`results_outbox.queue_result_for_report`). The per-read "Sensor read failed" log line is kept.
+- **One background reader, started once in `__main__`** (`start_water_level_sensor_reader`, before
+  `_resume_saved_session`), reads the sensor every `SENSOR_READ_INTERVAL_SECONDS = 30 * 60`, whether or
+  not a session is running, so a session started locally, resumed after a reboot or started by a remote
+  GCP apply all use the same readings.
+- **Settings come from `sensor_config.json` on every pass** (`load_saved_sensor_settings`), so a change
+  takes effect at the next pass without a restart. `_enabled: true` turns it on; the shipped file has
+  `_enabled: false`. A disabled sensor is not read and clears the latest reading, so a sensor turned off
+  stops affecting `h_a` at once.
+- **The latest successful reading is kept** with its time (`WaterLevelReading`). A failed read is
+  logged and keeps the previous reading. There is no age limit on a reading; a sensor that fails for
+  hours leaves the last good level in use, and the log shows each failure.
+- **Any exception from `read_sensor_once` counts as a failed read**, not only `RuntimeError`: the
+  pymodbus and pyserial exception sets are not documented, and a reader thread that died would stop
+  readings for the life of the process.
+- **Writes to `sensor_config.json` are atomic and serialised** (`_write_sensor_settings_atomically`: a
+  temporary file in the same folder, then `os.replace`, under `sensor_settings_lock`), so the Start
+  route and `POST /api/sensor/config` cannot interleave their read-modify-write, and a power cut never
+  leaves a half-written file that would read as "sensor off".
+- **`sensor_read_lock`** keeps the background pass, the Start route's immediate read and
+  `/api/sensor/test` from using the serial port at the same time. It is public because the test route
+  in `app_stream.py` takes it.
+- **Every reading is logged** with the time, the distance and the resulting `h_a` for the running
+  session's camera height; each clip also logs the `h_a` it was given (`apply_latest_water_level`).
+- **`read_clock_epoch_seconds`** is `time.time`, held in a module name so tests can fix the clock
+  without patching `time` for the whole process.
 
 ## rtsp/streaming/durable_write.py
 
@@ -962,6 +1187,19 @@ shows a fixed `quasi-v2 (Bodart 2024)` tag.
 
 ---
 
+## rtsp/static/js/shared/sensor.js
+
+- **The sensor-fault banner** (`pollSensorFault`) polls `/api/box/state` every 10 s and shows
+  `#sensorFaultBanner` ("Height sensor is not working. Using the last good reading.") while
+  `sensorFault` is true. It runs only where the banner element exists (the stream page), so the
+  static-mode page, which shares this file, is unaffected.
+- **The sensor toggle starts in the saved state.** On load the page reads `/api/sensor/config`; when it
+  has `_enabled: true` the toggle is switched on and its panel opened. Without this the toggle always
+  loaded off, and a local Start after a page reload saved `_enabled: false`, turning the box's
+  30-minute reader off for good. This applies only on the stream page, recognised by its `#rtspUrl`
+  camera-address field; the static-mode page (same shared file, no `#rtspUrl`) keeps its toggle off
+  until the user turns it on, so a static run reads the sensor only when asked.
+
 ## rtsp/static/js/stream/camera_settings.js
 
 Camera ONVIF settings panel, shown after a successful RTSP probe.
@@ -1048,6 +1286,10 @@ numeric-stability test running the real pyorc pipeline on the Kunah fixture vide
   shapes **before and after** each test — specifically to `deepcopy(_SESSION_DEFAULTS)` with *no
   extra keys*, matching what a truly fresh interpreter looks like (e.g. `is_recording` does not
   exist yet, matching the FOLLOWUPS #1 bug precondition).
+- `isolate_sensor_settings` (autouse) points `SENSOR_CONFIG_PATH` (in `streaming.config` and the copy
+  `app_stream` imported) at a temporary file and clears the sensor reader's latest reading, so no
+  test writes the git-tracked `rtsp/sensor_config.json`, reads a real Modbus sensor, or inherits a
+  reading from another test.
 
 ---
 
@@ -1068,6 +1310,17 @@ by a test, and known bugs are pinned, not fixed, with a comment pointing at `FOL
   `"true"`/`1`) — a deliberate anti-accidental-write gate at the validation layer.
 - Static-mode's fake pipeline/tests redirect `RESULTS_ROOT` to a `tmp_path` so real uploads/results
   are never touched or polluted by test runs.
+- `test_gcp_apply_camera_live_and_stop_race.py::test_a_stop_between_the_status_read_and_the_state_write_keeps_the_box_stopped`
+  presses Stop from inside the apply (wrapping `_install_gcp_reference`) on a second thread with its
+  own test client: Flask's test client cannot run a request inside another on the same thread
+  ("Popped wrong request context"). It fails on the code before the fix (the apply answered 200).
+
+## rtsp/tests/unit/test_processor_sensor_and_timeout.py
+
+Runs the real `_processor_thread` on a short list of fake clips (integrity, fitness, cleanup and
+`run_pipeline` replaced), stopping when the list is empty. The timeout test sets
+`PIPELINE_TIMEOUT_MINIMUM_SECONDS` to 0 and a 0.02 s clip length, so the limit is 0.1 s; the hanging
+fake pipeline thread ends by itself 2 s later.
 
 ---
 
@@ -1228,6 +1481,12 @@ behave alike; keep the two in step when either changes.
 
 ## agent/pravah_agent/services/ping_reply_service.py
 
+- **The reply carries camera, sensor and clock state when it is given the collaborators for them.**
+  With a `LocalAppClient` it adds `cameraLive`, `previewAgeSeconds`, `sensorFault` and
+  `sensorFaultSinceEpochSeconds` from `GET /api/box/state`; with a `ClockSyncMonitor` it adds
+  `clockSynced` and `clockOffsetSeconds`. A local app that does not answer within 1 s gives `null` for
+  the four app fields, so a hung app slows a ping by at most that second and never loses it. Without the
+  collaborators the reply is the original three fields.
 - **`requestId` is a string, echoed exactly as received.** The platform sends a UUID today, but the
   contract says "copied unchanged", and parsing it as a UUID would drop a reply over its format or
   change its case. A `requestId` that is missing, blank or not a string gets no reply.
@@ -1312,13 +1571,52 @@ behave alike; keep the two in step when either changes.
   callback thread, so a slow capture or upload cannot stall the MQTT connection or a ping reply.
   The platform sends one request per station at a time, so two workers are plenty.
 - **A failure is reported over MQTT** (`snapshot/reply`, status 503, 502 or 500) so the platform
-  answers the user at once instead of waiting out the timeout. A success sends no MQTT reply: the
+  answers the user at once instead of waiting out the timeout. A 503 carries the app's `code`
+  (`camera_not_live` or `frame_unreadable`) when the app sent one; the `reason` text is unchanged. A success sends no MQTT reply: the
   upload is the answer. A late upload the platform refuses (404) is reported the same way and is
   harmless.
 - **The upload token is never logged.**
 - **Disabled without `PRAVAH_PLATFORM_BASE_URL`.** The agent logs that snapshot requests are not
   answered and still answers pings. The setting is optional so a box installed before this feature
   keeps running after the code is updated.
+
+## agent/pravah_agent/services/request_freshness.py
+
+- **`describe_request_timing_problem`** is what the snapshot and GCP services call. It returns why a
+  request is dropped, with the skew in seconds between `sentAt` and the box clock, so a box clock that is
+  off is easy to spot in the log; `None` means process it.
+- **A `sentAt` more than `MAX_REQUEST_AHEAD_SECONDS = 15` in the future is dropped too.** It can only come
+  from a wrong clock, and accepting it let a box whose clock is behind take old requests as fresh.
+  `request_is_stale` still answers only "older than 15 s"; a future request is not stale, it is invalid.
+- **No readable `sentAt` is still processed**, as before.
+
+## agent/pravah_agent/services/clock_sync_monitor.py
+
+- **`current_clock_report_fields` serves pings and result reports and never runs a command.** A ping
+  reply runs on paho's callback thread, which also handles `gcp/apply`, so a `chronyc` that hangs (5 s
+  timeout each, two commands) there would stall all MQTT handling. The daemon thread started from
+  `__main__` refreshes the cached status (`refresh_clock_status`) every `CLOCK_STATUS_REFRESH_SECONDS`
+  (60); `current_clock_report_fields` only returns the cached value, under a lock held just for the
+  assignment, so it cannot wait on a running check. Before the first check finishes both fields are
+  `null`. `clockSynced` and `clockOffsetSeconds` are also `null` when the clock cannot be checked, and
+  `clockOffsetSeconds` is `null` under `timedatectl` alone, which gives no offset. Positive means the box
+  clock is fast. `test_a_hanging_clock_check_does_not_block_reporting_the_clock` pins this.
+- **Reads the clock's sync state, never sets the clock.** chrony or systemd-timesyncd keeps the clock
+  right (`deploy/iot/README.md`); the agent only reports when that stops working.
+- **`chronyc tracking` first, then `timedatectl show -p NTPSynchronized`.** chrony gives the offset
+  (`System time : N seconds fast|slow of NTP time`; fast is positive) and the sync state
+  (`Leap status : Not synchronised` means unsynced). timedatectl gives only synced or not. A command
+  that is missing, exits non-zero (for example `chronyc` with no `chronyd` running) or takes more than
+  5 s counts as no answer, and the next one is tried.
+- **Warnings:** not synced, or synced but more than `CLOCK_OFFSET_WARNING_SECONDS = 5` off. If neither
+  tool answers, one warning for the life of the process, then nothing; the agent never fails over it.
+- **Refreshed at start and every minute, logged at start and every hour** (`CLOCK_CHECK_INTERVAL_SECONDS`),
+  on its own daemon thread, so a sync that quietly stops is logged within the hour while the cached
+  value reported to the platform is at most a minute old.
+- **`_check_clock_sync_forever` catches any exception from a check**, logs it with its traceback and
+  carries on, so one surprising output cannot end the checks for the life of the agent.
+- **Not sent to the platform.** Whether `clockOffsetSeconds`/`clockSynced` should go into `ping/reply`
+  or the results is an open decision: `docs/PR5_FOLLOWUP_PROPOSALS.md`.
 
 ## agent/pravah_agent/services/gcp_apply_service.py
 
@@ -1328,10 +1626,16 @@ behave alike; keep the two in step when either changes.
   of rules; a request with missing fields reaches the app and comes back as its 400.
 - **The app's HTTP status becomes the reply's `status`** (200, 400, 404, 503), anything else is 500.
   A local app that is not running is 503, which the platform shows as "box cannot start".
+- **The app's `code` goes into the reply as `code`** when it is on the fixed list; otherwise the
+  reply has no `code`.
 - **One worker.** Applies are serialised, so two requests cannot race to start processing.
 
 ## agent/pravah_agent/services/results_report_service.py
 
+- **Each published report gets `clockSynced` and `clockOffsetSeconds` at publish time** (when given a
+  `ClockSyncMonitor`), on a copy, so the app's outbox file is unchanged. A resent report carries the
+  clock state at the resend, not at the measurement: the fields say whether the box clock can be trusted
+  now, which is what the platform needs to judge `measuredAt` and notice a box whose sync has stopped.
 - **At-least-once delivery.** The app keeps each result in its outbox until the platform's
   acknowledgement. The service polls the outbox every 5 s, publishes what is there, and publishes an
   unacknowledged result again after 60 s. A QoS 1 PUBACK only means IoT Core took the message, not
@@ -1414,8 +1718,14 @@ behave alike; keep the two in step when either changes.
 
 ## agent/pravah_agent/web_clients/local_app_client.py
 
+- **`read_box_state` reads `GET /api/box/state` with a 1 s timeout** and returns `None` on any failure
+  or non-200 answer. A field of the wrong type becomes `null` rather than being passed on.
 - **Talks to the LSPIV app on `127.0.0.1:5002`** (`POST /api/stream/snapshot/capture`), so the agent
   does no image work and needs no OpenCV. 503 from the app means the camera has no recent frame.
+- **Rejection codes are read from the app's JSON body and passed on only if they are in
+  `KNOWN_REJECTION_CODES`**, so the reply never carries a code outside the contract's list.
+- **`capture_snapshot` gives `frame_unreadable` its own reason**, "the box could not read the camera's
+  latest frame"; every other 503 keeps "the camera has no recent frame".
 - **`apply_gcps` never raises**: an unreachable app is reported as a 503 outcome, because the platform
   is waiting for a reply and must always get one. The two results calls do raise `LocalAppError`,
   because their caller is a polling loop that retries anyway.
