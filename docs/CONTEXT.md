@@ -1295,13 +1295,13 @@ behave alike; keep the two in step when either changes.
   on arrival order. `rtsp/` ignores the parameter and lists oldest first; only `rtsp_sequential/` (the box
   app) supports it.
 - **A result's picture is published as a key, never as the image.** The app stores the clip's
-  velocity-vector PNG (`*_camera_overlay_quasi.png`) next to the result, under a name derived from its interval, and the report
+  velocity-vector PNG (`*_camera_overlay_quasi.png`) next to the result, under a name derived from the run's start time (when its picture is wanted, see `arrow_photo_schedule.py`), and the report
   from the app names it `arrowPhotoName`. The service replaces that with `arrowPhotoKey` only
   when `report_photo_keys` is on, which `__main__` sets when `PRAVAH_PHOTO_UPLOAD_BASE_URL` is configured, so a box
   that cannot upload never advertises a picture. The key is the full object path as the uploader stores it:
   the photo store address's folder (`photo_store_folder`, from `result_photo_uploader.photo_store_folder`, slashes
   trimmed), then the box id, then the name, so address `https://store/arrow-photos/` gives
-  `arrow-photos/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`; an address with no folder gives `<boxId>/<name>.png`. The name is the interval's, so every result of one interval reports the same key. The platform and
+  `arrow-photos/<boxId>/run-<runStartEpochSeconds>.png`; an address with no folder gives `<boxId>/<name>.png`. The name is `run-<runStartEpochSeconds>.png`, so the key carries the start time of the run whose picture it is. The platform and
   any other service can use it as is, with no knowledge of the address. The report is not held back by the picture: it is published as
   soon as it is queued and the picture follows on its own track (`result_photo_upload_service.py`).
 - **The platform must tolerate duplicates** (it keys on `resultId`). A duplicate is expected whenever
@@ -1323,9 +1323,9 @@ behave alike; keep the two in step when either changes.
   report's acknowledgement loop: a slow or down photo store must never delay a measurement reaching the platform.
 - **Delete only after the store accepted it, and only if it is still the bytes that were uploaded.** The app keeps each
   picture on the SSD until the agent has `PUT` it and got a 2xx, then the agent asks the app to discard it, sending the
-  sha256 of the bytes it read. A 409 (`ResultPhotoChangedError`: a late clip replaced the slot's picture after the read)
+  sha256 of the bytes it read. A 409 (`ResultPhotoChangedError`: the picture was replaced after the read)
   is not a failure: the service leaves the file, records no hold and no backoff, and uploads it again on the next round
-  under the same key, since an ended slot is listed again. A failed upload leaves it for the next poll, so an outage
+  under the same key, since a replaced picture is listed again. A failed upload leaves it for the next poll, so an outage
   of the store or of the network loses nothing (until the cap below).
 - **2 pictures per 5 s poll, newest first** (about 0.4 a second), the same reasoning as the results' 2 a second: a
   backlog after an outage must not flood the store, and the newest picture is the one a person is looking at.
@@ -1456,32 +1456,54 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   150 MB at the estimated size. Pictures are independent of results: acknowledging a result does not delete its
   picture, only a successful upload does.
 - **Names are checked** (`RESULT_PHOTO_NAME_PATTERN`) before any file is touched, so the read and discard routes cannot
-  be pointed at another path. It accepts the slot name `<slotStartEpochSeconds>-<intervalMinutes>.png` and the older
-  `<32 hex>.png` (result id) name, so pictures stored by earlier versions on deployed boxes are still listed, read and
-  uploaded; an old name counts as a slot that ended at its file time and is listed, uploaded and dropped like any other.
-- **One picture per interval, one key per interval** (`_store_result_photo`, `list_result_photos`). The interval is the
-  station setting in `arrow_photo_interval.py` (default 6 h, at least 30 min). The picture is stored as
-  `<slotStartEpochSeconds>-<intervalMinutes>.png`, where the slot is `floor(result["ts"] / interval seconds) * interval
-  seconds`, computed from the result's measurement time and not the file time, so a late clip lands in the slot it was
-  measured in. `os.replace` overwrites the slot's file atomically, so the newest run of a slot wins without any
-  clean-up pass, and every result of the slot reports that same name, so the key is exact: it names the object that the
-  agent uploads once the slot has ended. Slots start at the epoch, so with an interval that does not divide 1440 minutes
-  they do not line up with UTC midnight (6 h slots do: 00:00, 06:00, 12:00, 18:00 UTC; 5 h slots do not), and they do not
-  drift with restarts. `list_result_photos` decides that a slot has ended from the name (`slotStart + minutes * 60 <=
-  now`), never from the file time, and lists only ended slots, newest first; the picture of the running slot waits. A
-  slot with no picture uploads nothing and nothing is carried into the next one. The 500-picture cap (newest slots kept)
-  and the agent's upload backoff are unchanged and work on whatever this lists.
-- **Changing the interval later does not merge or delete existing files.** A new name carries its own interval
-  (`...-360.png` and `...-30.png` can coexist and even cover the same time), so a photo stored under the old setting
-  keeps the key its results were already reported with, and the platform never sees a key whose object was renamed.
-  The price is that around a change two photos can cover overlapping time, which is harmless.
-- **A late clip can overwrite a photo the agent has already read.** A clip whose measurement time falls in an already
-  ended slot replaces that slot's file; if the replacement lands between the agent's read and its discard, a plain delete
+  be pointed at another path. It accepts `run-<runStartEpochSeconds>.png` and, for pictures stored by earlier versions
+  that are still waiting on deployed boxes, the slot name `<slotStartEpochSeconds>-<intervalMinutes>.png` and the
+  `<32 hex>.png` (result id) name. An old result id name counts as a slot that ended at its file time; an old slot name
+  is listed once `slotStart + minutes * 60 <= now` (or at once if its slot starts more than one interval ahead of the
+  box clock, which is a clock that was wrong at boot); a `run-` name is listed at once, because it is only ever
+  finalised after it was chosen.
+- **Where a picture is stored is decided by `arrow_photo_schedule.offer_arrow_photo`, not here.** `queue_result_for_report`
+  passes it the run's start time (`run_started_epoch_seconds`, the clip's `capture_started_at`; the result's own time
+  when a caller gives none), the result's time and the overlay file. It gets back the name to report, or `None` when
+  the picture was not kept (it lost to a closer run, or the copy failed with an `OSError`, which never blocks the
+  result). Then it prunes to `RESULT_PHOTOS_MAX_COUNT`.
+- **A late clip can overwrite a photo the agent has already read.** A picture can be replaced (an old
+  slot-named file by a late clip, a `run-` file by a run that began in the same second); if the replacement lands between the agent's read and its discard, a plain delete
   would drop a picture that was never uploaded. `discard_result_photo` therefore takes the sha256 of the bytes the agent
-  read (`?sha256=` on the `DELETE` route) and, under `_photo_files_lock`, which `_store_result_photo` holds around the
-  `os.replace`, compares it with the file and refuses with `ResultPhotoChangedError` (409 from the route) when it
+  read (`?sha256=` on the `DELETE` route) and, under `photo_files_lock`, which `offer_arrow_photo` holds around its writes and
+  renames, compares it with the file and refuses with `ResultPhotoChangedError` (409 from the route) when it
   differs. The agent leaves the file and uploads it again next round (see `result_photo_upload_service.py`). A call
   without `sha256` still deletes unconditionally, so a caller that does not send it keeps working but is exposed to the race.
+
+## rtsp_sequential/streaming/arrow_photo_schedule.py
+
+- **The picture is drawn only when it is needed.** `processor._processor_thread` asks `arrow_photo_is_wanted(run start)`
+  before each pipeline run and puts `skip_camera_overlay` in the job state when the answer is no; `piv/pipeline.py`
+  then does not call `save_camera_overlay`. The switch defaults to drawing, so static mode and any other caller of
+  `run_pipeline` are unchanged, and it touches no number the pipeline reports.
+- **The target after the first photo is computed, never stored.** It is `last_photo_finished_epoch_seconds + the interval saved now`
+  (`_target_epoch_seconds`), so shortening or lengthening the interval takes effect at the next run: from a photo that
+  finished at 12:00 under 1 h, changing to 30 min at 12:40 makes the target 12:30, already past, and the next run to
+  start is wanted and chosen at once. Before any photo, the target is the next multiple of the interval after the start of the first run checked (an epoch
+  multiple, so with 30 minutes 12:00, 12:30, ...), and `arrow_photo_is_wanted` stores it at once in
+  `first_target_epoch_seconds`, so later runs keep aiming at that target instead of sliding to the next multiple when a run
+  starts after it. It is dropped when a photo is chosen, so a first target does not follow an interval change.
+- **A run is wanted from five minutes before the target** (`ARROW_PHOTO_EARLY_START_MARGIN_SECONDS`), measured on the
+  clip's recording start (`capture_started_at`). The margin is a guess at how long a run takes to finish; a run that
+  starts earlier is skipped even if it would have finished near the target.
+- **The kept picture is the one whose result time is closest to the target, the earlier on a tie.** A run that finishes
+  before the target is held as `<name>.candidate` (a suffix `RESULT_PHOTO_NAME_PATTERN` does not accept, so it is never
+  listed) and replaced by a later run that is closer, which, before the target, is always the later one. The first run
+  that finishes at or after the target settles it: the closer of that run and the held one is renamed to its `.png`
+  name and listed, the other is dropped, and `last_photo_finished_epoch_seconds` becomes its finish time. Nothing later
+  can be closer, because finish times only grow. A run that loses is reported with no key (`offer_arrow_photo`
+  returns `None`); a held run that is later replaced was already reported with its key, whose object then never exists.
+- **Held state survives a restart**: `arrow_photo_schedule.json` in `PRAVAH_STATE_DIR` holds the last finish time, the
+  held run (name and finish) and the first target. A held run whose file is gone is forgotten; any `.candidate` file the
+  schedule does not name is deleted. A damaged or missing schedule file reads as "no photo yet".
+- **The schedule is written before the settled picture is renamed.** A crash between the two loses that picture (its
+  `.candidate` file is deleted by the next offer) instead of listing two pictures for one target, as renaming first would.
+- **Photos finalised under the old interval-slot scheme are not touched** (see `results_outbox.py`).
 
 ## rtsp_sequential/streaming/arrow_photo_interval.py
 
@@ -1497,8 +1519,9 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   always shows a value the slider can hold: a saved value that is not a multiple of the slider's step (30) is rounded
   to the step for display, and when the `PUT` fails (a 400 or no answer) `saveArrowPhotoInterval` re-reads the saved
   value with the `GET` and shows that, instead of leaving the unsaved value on screen.
-- **Slots start at the epoch, not at midnight.** A slot's start is a multiple of the interval counted from 1970-01-01
-  00:00 UTC, so slots coincide with UTC midnight only when the interval divides 1440 minutes (30, 60, 120, 180, 240, 360,
-  480, 720, 1440 do; 90, 300 or 420 do not). Both the box and a platform building the key use the same arithmetic.
+- **Targets before the first photo start at the epoch, not at midnight.** The first target is a multiple of the interval
+  counted from 1970-01-01 00:00 UTC, so it coincides with UTC midnight only when the interval divides 1440 minutes (30, 60,
+  120, 180, 240, 360, 480, 720, 1440 do; 90, 300 or 420 do not). The interval is now the spacing between photos, not a
+  slot a result is filed under.
 
-- **`results_outbox` future-dated photo slots:** a photo whose slot starts more than one interval ahead of the box clock (the clock was wrong at boot and NTP later fixed it) is listed at once, not hidden until real time catches up, so it cannot block or outlive the 500-photo cap. A slot at most one interval ahead still waits.
+- **`results_outbox` future-dated photo slots (old slot-named files only):** a photo whose slot starts more than one interval ahead of the box clock (the clock was wrong at boot and NTP later fixed it) is listed at once, not hidden until real time catches up, so it cannot block or outlive the 500-photo cap. A slot at most one interval ahead still waits.

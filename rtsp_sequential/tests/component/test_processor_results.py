@@ -173,6 +173,37 @@ def test_the_overlay_picture_of_a_measured_clip_is_kept_for_upload_while_the_out
     assert list(environment.output_dir.iterdir()) == []
 
 
+def test_the_overlay_picture_is_not_asked_for_when_no_photo_is_wanted_yet(processor_environment):
+    environment = processor_environment
+    asked_to_skip = []
+
+    def pipeline_recording_the_switch(config, video_path, job_state, job_id, out):
+        asked_to_skip.append(job_state.get("skip_camera_overlay"))
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", pipeline_recording_the_switch)
+    environment.run()
+
+    assert asked_to_skip == [True]
+
+
+def test_the_overlay_picture_is_asked_for_when_the_run_starts_within_five_minutes_of_the_target(processor_environment):
+    environment = processor_environment
+    asked_to_skip = []
+    first_target = 21600 * 1000
+    with session_lock:
+        session["_capture_times"][0] = (first_target - 240.0, first_target - 180.0)
+
+    def pipeline_recording_the_switch(config, video_path, job_state, job_id, out):
+        asked_to_skip.append(job_state.get("skip_camera_overlay"))
+        return {"mean_speed": 0.4, "median_speed": 0.41, "max_speed": 0.7}
+
+    environment.monkeypatch.setattr(environment.processor, "run_pipeline", pipeline_recording_the_switch)
+    environment.run()
+
+    assert asked_to_skip == [False]
+
+
 def test_a_clip_where_the_camera_moved_queues_no_photo(processor_environment):
     import streaming.results_outbox as results_outbox
     environment = processor_environment

@@ -53,3 +53,4 @@ def isolate_station_files(tmp_path, monkeypatch):
     monkeypatch.setattr(streaming_config, "REPLACED_CAMERA_MARKER_PATH", tmp_path / "replaced_camera_unproven")
     monkeypatch.setattr(streaming_config, "DEFAULT_CAMERA_ADDRESS", "")
     monkeypatch.setattr(streaming_config, "ARROW_PHOTO_INTERVAL_PATH", tmp_path / "arrow_photo_interval.json")
+    monkeypatch.setattr(streaming_config, "ARROW_PHOTO_SCHEDULE_PATH", tmp_path / "arrow_photo_schedule.json")

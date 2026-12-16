@@ -319,27 +319,28 @@ Topic: `pravah/boxes/{boxId}/results/report`
 }
 ```
 
-- `arrowPhotoKey` is present only for a measured clip (`status` `ok`) that has a velocity-vector picture, on a box
-  whose photo store is set up. It is the full object path of that picture as stored, to be used as it is. The picture
-  belongs to the **interval**, not to the result: the box keeps one picture per interval slot, named
-  `<slotStartEpochSeconds>-<intervalMinutes>.png`, and every result measured in that slot reports the same key. The
-  box uploads the PNG with an HTTP `PUT` to `<photo store address>/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`,
-  and the key is built as `<folder>/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`, where `<folder>` is the
-  path of the photo store address with its leading and trailing slashes removed. Example: store address
-  `https://store/arrow-photos/`, box `box-12`, a 6 h interval (360 minutes) whose slot starts at epoch second
-  `1796644800` gives `arrow-photos/box-12/1796644800-360.png`. If the address has no path the key is
-  `<boxId>/<name>.png`. The platform finds the object at the root of the store's host with this key. A platform that
-  needs to build the key itself must use the same slot: `slotStartEpochSeconds = floor(measuredAt / (intervalMinutes * 60))
-  * intervalMinutes * 60`, with `measuredAt` as epoch seconds.
-- **The picture is uploaded once its interval has ended.** The default interval is 6 hours, set on the box, never
-  below 30 minutes. Slots start at the epoch (`slotStartEpochSeconds` is a multiple of the interval in seconds), so
-  they line up with UTC midnight only when the interval divides 1440 minutes (6 hours: 00:00, 06:00, 12:00, 18:00 UTC).
-  A result in the still-open interval already reports the key, but the object exists only after the interval closes
-  (and after the upload, which can take longer if the store or the network is down), so the platform should show the
-  photo only after the interval has closed and must treat a missing object as "not there yet", never as an error.
-  A later clip of an already-ended slot can replace the picture; it is uploaded again, under the same key. The box keeps
-  at most 500 waiting pictures and drops the oldest. Changing the interval on the box does not rename or merge existing
-  pictures: each name carries its own interval, so results already reported keep a key that is still right.
+- `arrowPhotoKey` is present only for a measured clip (`status` `ok`) whose run produced a velocity-vector picture, on
+  a box whose photo store is set up. It is the full object path of that picture as stored, to be used as it is. The
+  picture belongs to the **run**: the key is `<folder>/<boxId>/run-<runStartEpochSeconds>.png`, where
+  `runStartEpochSeconds` is normally the time the clip began recording, in whole epoch seconds, and `<folder>` is the path of
+  the photo store address with its leading and trailing slashes removed. The box uploads the PNG with an HTTP `PUT` to
+  `<photo store address>/<boxId>/run-<runStartEpochSeconds>.png`. Example: store address `https://store/arrow-photos/`,
+  box `box-12`, a run that began recording at epoch second `1796644800` gives
+  `arrow-photos/box-12/run-1796644800.png`. If the address has no path the key is `<boxId>/<name>.png`. The platform
+  finds the object at the root of the store's host with this key.
+- **Not every measured clip has a picture.** The box does not draw the picture for every clip. It wants one picture
+  every interval (default 6 hours, set on the box, never below 30 minutes): the next target is the finish time of the
+  last chosen picture plus the interval now set on the box, or, before any picture, the next multiple of the interval
+  from the epoch. Only runs that begin recording within 5 minutes before the target, or later, produce a picture, and
+  of those the box keeps the one whose result was produced closest to the target (the earlier one on a tie) and
+  uploads only that one. A result whose run did not draw a picture, or whose picture lost to a closer run when the
+  result was produced, carries no key.
+- **A reported key can name an object that never arrives.** A run reports its key as soon as its result is produced, but
+  it is the closest run to the target that is kept. If a later run, still before the target, is closer, the earlier
+  picture is deleted and its key will never have an object. The platform must treat a missing object as "not there
+  yet or never", never as an error. The box keeps at most 500 waiting pictures and drops the oldest. Pictures already
+  waiting on a box under the older names (`<slotStartEpochSeconds>-<intervalMinutes>.png`, `<32 hex>.png`) are still
+  uploaded, and results already reported with those keys keep them.
 - `resultId` is unique per result and never reused. The platform keeps it and ignores a second
   report with the same one.
 - `status` is `ok` for a measurement, or `camera_moved` when the clip was judged unfit and the

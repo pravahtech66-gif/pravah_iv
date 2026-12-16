@@ -588,7 +588,8 @@ def run_pipeline(config: dict, video_path: str, job_state: dict, job_id: str, ou
         visualize(job_state, viz_results, video_path, out_png)
     except Exception as e:
         _log(job_state, f"WARNING: Visualization failed: {e}")
-    save_camera_overlay(job_state, video, piv_mean, out_overlay)
+    if not job_state.get("skip_camera_overlay"):
+        save_camera_overlay(job_state, video, piv_mean, out_overlay)
 
     if not np.isfinite(mean_surface):
         write_debug_json(job_state, out_dir, stem, debug)
