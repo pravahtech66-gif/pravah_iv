@@ -97,11 +97,29 @@ curl -X POST -H "X-Internal-Token: <token>" http://localhost:8000/api/internal/b
 
 1. Update the `pravah-box` and `pravah-platform` policies in AWS from `box-policy.json` and
    `platform-policy.json` and make the new version the default. Without this, IoT Core silently
-   refuses the new subscriptions and the box looks fine but never answers snapshot, GCP, camera replace or results
+   refuses the new subscriptions and the box looks fine but never answers snapshot, GCP, camera replace, restart or results
    messages.
 2. Set `PRAVAH_PLATFORM_BASE_URL` (an `https://` address) in `/etc/pravah/agent.env` on the box, and
    `PRAVAH_CAMERA_ADDRESS` in `/etc/pravah/app.env` (readable by root only: it holds the camera password).
-3. Deploy the agent and restart `pravah-agent`. When the box app or `pravah-app.service` changed, deploy those
+3. Install the restart permission rule, once per box. Without it the box answers restart requests with 503:
+   `sudo install -m 644 deploy/pravah-agent-reboot.rules /etc/polkit-1/rules.d/50-pravah-agent-reboot.rules`
+   A box that booted less than 30 minutes ago refuses restart requests with 429 `restart_too_soon`, and
+   one with `apt`, `dpkg` or unattended-upgrades running refuses with 409 `package_upgrade_running`, so
+   after installing or rebooting a box leave it 30 minutes before testing a restart.
+4. Deploy the agent and restart `pravah-agent`. When the box app or `pravah-app.service` changed, deploy those
    too, run `systemctl daemon-reload` and restart `pravah-app`.
-4. In the IoT Core **MQTT test client**, subscribe to `pravah/boxes/<thing name>/#` and confirm the
+5. In the IoT Core **MQTT test client**, subscribe to `pravah/boxes/<thing name>/#` and confirm the
    box answers a ping before testing the other messages.
+5. Keep the box clock synced all the time. The 15-second request check and every result's
+   `measuredAt` depend on it, and a PC clock drifts a few seconds a day (a dead backup battery or a
+   long power cut can reset it entirely). Install and enable chrony, which corrects drift gradually,
+   without jumps that could disturb clip timing, and catches up right after a reboot:
+   ```
+   sudo apt install chrony && sudo systemctl enable --now chrony
+   ```
+   Or, if chrony is not wanted, confirm that `systemd-timesyncd` is active
+   (`systemctl is-active systemd-timesyncd`). Do not add a periodic "reset the time" job instead.
+6. Check that the clock is synced: `chronyc tracking` shows `Leap status : Normal` and a `System time`
+   offset well under a second, or `timedatectl show -p NTPSynchronized` prints `NTPSynchronized=yes`.
+   The agent runs the same check every hour and logs a warning when the clock is not synced or is
+   more than 5 seconds off (`journalctl -u pravah-agent | grep clock`).

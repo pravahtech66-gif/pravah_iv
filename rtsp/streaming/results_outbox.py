@@ -7,6 +7,7 @@ import uuid
 from typing import Optional
 
 from streaming import config as streaming_config
+from streaming.water_level_sensor import sensor_fault_since_epoch_seconds
 
 RESULT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 
@@ -28,6 +29,10 @@ def queue_result_for_report(result: dict, water_surface_elevation: Optional[floa
         "fitnessReasons": result.get("fitness_reasons"),
         "waterSurfaceElevation": water_surface_elevation,
     }
+    if result.get("timeout_seconds") is not None:
+        report["timeoutSeconds"] = result["timeout_seconds"]
+    if sensor_fault_since_epoch_seconds() is not None:
+        report["waterLevelSensorFault"] = True
     outbox_dir = streaming_config.RESULTS_OUTBOX_DIR
     outbox_dir.mkdir(parents=True, exist_ok=True)
     file_descriptor, temporary_name = tempfile.mkstemp(dir=outbox_dir, suffix=".tmp")

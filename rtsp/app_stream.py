@@ -15,16 +15,30 @@ from streaming.config import (
     _check_desktop_writable,
 )
 
+import contextlib
 import dataclasses
 import json
+import os
 import threading
 import time
 import uuid
 from fractions import Fraction
+from typing import Optional
 
 from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 
 from sensor_reader import list_com_ports, read_sensor_once
+from streaming.water_level_sensor import (
+    clear_latest_water_level_reading,
+    migrate_legacy_sensor_settings,
+    read_water_level_sensor_now,
+    save_sensor_enabled_setting,
+    save_sensor_settings_keeping_enabled,
+    sensor_fault_since_epoch_seconds,
+    sensor_read_lock,
+    start_water_level_sensor_reader,
+    water_level_from_reading,
+)
 from streaming.session import (
     session,
     session_lock,
@@ -40,8 +54,10 @@ from streaming.log_redaction import redact_camera_address_in_request_log
 from streaming.clip_manifest import mask_url_password, read_video_stream_info
 from streaming.snapshot_recorder import _run_snapshot_recording
 from streaming.snapshot_capture import SnapshotUnavailableError, capture_gcp_snapshot
-from streaming.station_state import load_station_state, mark_station_stopped, save_station_state
+from streaming.station_state import load_station_state, save_station_state
 from streaming.gcp_apply import GcpApplyError, build_pipeline_config
+from streaming.rejection_codes import CAMERA_NOT_LIVE, FRAME_UNREADABLE, NO_STATION_SETUP, SNAPSHOT_EXPIRED
+from streaming import config as streaming_config
 from streaming.gcp_candidate import keep_previous_reference_for_candidate, new_gcp_candidate
 from streaming.results_outbox import acknowledge_result, list_unreported_results
 from streaming.batch_recorder import _recorder_thread
@@ -51,6 +67,17 @@ from streaming.manual_recorder import _start_manual_recording, _stop_manual_reco
 
 PREVIEW_FRESH_S = 5
 PROBE_WAIT_S = 20
+
+_session_launch_lock = threading.Lock()
+_gcp_apply_lock = threading.Lock()
+
+
+class SessionAlreadyRunningError(Exception):
+    pass
+
+
+class SessionStateNotSavedError(OSError):
+    pass
 
 app = Flask(__name__, static_folder="static", template_folder="templates")
 redact_camera_address_in_request_log()
@@ -99,7 +126,8 @@ def api_stream_start():
             config = json.loads(request.form.get("config", "{}"))
         except json.JSONDecodeError:
             return jsonify({"error": "Malformed config JSON"}), 400
-        sensor_enabled = request.form.get("sensor_enabled") == "true"
+        sensor_enabled = (None if "sensor_enabled" not in request.form
+                          else request.form.get("sensor_enabled") == "true")
         try:
             sensor_config = json.loads(request.form.get("sensor_config", "null"))
         except json.JSONDecodeError:
@@ -109,7 +137,7 @@ def api_stream_start():
         rtsp_url = body.get("rtsp_url", "").strip()
         batch_duration_s = int(body.get("batch_duration_s", 60))
         config = body.get("config", {})
-        sensor_enabled = body.get("sensor_enabled") is True
+        sensor_enabled = None if "sensor_enabled" not in body else body.get("sensor_enabled") is True
         sensor_config = body.get("sensor_config")
 
     with session_lock:
@@ -129,27 +157,63 @@ def api_stream_start():
     if not _check_ffmpeg():
         return jsonify({"error": "ffmpeg not found. Install ffmpeg and add it to PATH."}), 500
 
-    sensor_fallback = False
-    sensor_fallback_reason = None
-    if sensor_enabled and isinstance(sensor_config, dict) and sensor_config:
-        try:
-            distance_m, _ = read_sensor_once(sensor_config)
-            cam_z = config.get("lens_position", [0, 0, 0])[2]
-            config["h_a"] = cam_z - distance_m
-            _slog(f"Sensor: distance={distance_m:.4f} m, camZ={cam_z:.4f} m → h_a={config['h_a']:.4f}")
-        except RuntimeError as e:
-            sensor_fallback = True
-            sensor_fallback_reason = str(e)
-            _slog(f"Sensor fallback ({e}), using manual h_a={config.get('h_a')}")
-
-    session_id = _launch_session(
-        rtsp_url, batch_duration_s, config, sensor_fallback, sensor_fallback_reason
-    )
+    try:
+        with _claimed_session_launch():
+            if sensor_enabled is not None:
+                try:
+                    save_sensor_enabled_setting(
+                        sensor_enabled and isinstance(sensor_config, dict) and bool(sensor_config), sensor_config
+                    )
+                except OSError as failure:
+                    _slog(f"Sensor enabled setting not saved, starting anyway: {failure}")
+            sensor_fallback = False
+            sensor_fallback_reason = None
+            try:
+                sensor_reading = read_water_level_sensor_now()
+            except RuntimeError as e:
+                sensor_reading = None
+                clear_latest_water_level_reading()
+                sensor_fallback = True
+                sensor_fallback_reason = str(e)
+                _slog(f"Sensor fallback ({e}), using manual h_a={config.get('h_a')}")
+            if sensor_reading is not None:
+                config["h_a"] = water_level_from_reading(
+                    {"lens_position": config.get("lens_position", [0, 0, 0])}, sensor_reading
+                )
+            session_id = _start_claimed_session(
+                rtsp_url, batch_duration_s, config, sensor_fallback, sensor_fallback_reason, None
+            )
+    except SessionAlreadyRunningError:
+        return jsonify({"error": "Session already running"}), 409
+    except SessionStateNotSavedError as failure:
+        return jsonify({"error": str(failure)}), 500
     return jsonify({"ok": True, "session_id": session_id})
+
+
+@contextlib.contextmanager
+def _claimed_session_launch():
+    if not _session_launch_lock.acquire(blocking=False):
+        raise SessionAlreadyRunningError()
+    try:
+        with session_lock:
+            if session["status"] in ("running", "stopping"):
+                raise SessionAlreadyRunningError()
+        yield
+    finally:
+        _session_launch_lock.release()
 
 
 def _launch_session(
     rtsp_url, batch_duration_s, config, sensor_fallback=False, sensor_fallback_reason=None, gcp_candidate=None
+):
+    with _claimed_session_launch():
+        return _start_claimed_session(
+            rtsp_url, batch_duration_s, config, sensor_fallback, sensor_fallback_reason, gcp_candidate
+        )
+
+
+def _start_claimed_session(
+    rtsp_url, batch_duration_s, config, sensor_fallback, sensor_fallback_reason, gcp_candidate
 ):
     config.setdefault("use_stabilization", False)
 
@@ -198,7 +262,10 @@ def _launch_session(
     recorder.start()
     processor.start()
 
-    save_station_state(rtsp_url, batch_duration_s, config, running=True, gcp_candidate=gcp_candidate)
+    try:
+        save_station_state(rtsp_url, batch_duration_s, config, running=True, gcp_candidate=gcp_candidate)
+    except OSError as failure:
+        raise SessionStateNotSavedError(f"processing started but its settings were not saved: {failure}") from failure
     _slog(f"Session {session_id} started — batch_duration={batch_duration_s}s")
     return session_id
 
@@ -211,14 +278,23 @@ def api_stream_stop():
         session["status"] = "stopping"
         stop_event = session["_stop_event"]
         is_rec = session.get("is_recording", False)
+        if stop_event is not None:
+            stop_event.set()
+        try:
+            save_station_state(
+                session["rtsp_url"], session["batch_duration_s"], session["_pipeline_config"], running=False,
+                gcp_candidate=session["_gcp_candidate"],
+            )
+            state_save_failure = None
+        except OSError as failure:
+            state_save_failure = failure
 
     if is_rec:
         _stop_manual_recording()
 
-    if stop_event is not None:
-        stop_event.set()
-
-    mark_station_stopped()
+    if state_save_failure is not None:
+        _slog(f"Stop requested by client, but the stop was not saved on the box: {state_save_failure}")
+        return jsonify({"ok": False, "error": f"stopped, but not saved on the box: {state_save_failure}"}), 500
     _slog("Stop requested by client")
     return jsonify({"ok": True})
 
@@ -301,11 +377,28 @@ def api_stream_results():
     return jsonify({"results": results})
 
 
-def _preview_is_fresh() -> bool:
+def _preview_age_seconds() -> Optional[float]:
     try:
-        return time.time() - PREVIEW_PATH.stat().st_mtime < PREVIEW_FRESH_S
+        return time.time() - PREVIEW_PATH.stat().st_mtime
     except OSError:
-        return False
+        return None
+
+
+def _preview_is_fresh() -> bool:
+    preview_age_seconds = _preview_age_seconds()
+    return preview_age_seconds is not None and preview_age_seconds < PREVIEW_FRESH_S
+
+
+@app.route("/api/box/state", methods=["GET"])
+def api_box_state():
+    preview_age_seconds = _preview_age_seconds()
+    fault_since_epoch_seconds = sensor_fault_since_epoch_seconds()
+    return jsonify({
+        "cameraLive": preview_age_seconds is not None and preview_age_seconds < PREVIEW_FRESH_S,
+        "previewAgeSeconds": None if preview_age_seconds is None else round(max(preview_age_seconds, 0.0), 1),
+        "sensorFault": fault_since_epoch_seconds is not None,
+        "sensorFaultSinceEpochSeconds": fault_since_epoch_seconds,
+    })
 
 
 @app.route("/api/stream/probe", methods=["GET"])
@@ -393,11 +486,11 @@ def api_stream_snapshot_capture():
         return jsonify({"ok": False, "error": (
             f"max_width_px must be an integer from {SNAPSHOT_MIN_WIDTH_PX} to {SNAPSHOT_MAX_WIDTH_PX}")}), 400
     if not _preview_is_fresh():
-        return jsonify({"ok": False, "error": "no recent frame from camera"}), 503
+        return jsonify({"ok": False, "error": "no recent frame from camera", "code": CAMERA_NOT_LIVE}), 503
     try:
         snapshot = capture_gcp_snapshot(max_width_px)
     except SnapshotUnavailableError as failure:
-        return jsonify({"ok": False, "error": str(failure)}), 503
+        return jsonify({"ok": False, "error": str(failure), "code": FRAME_UNREADABLE}), 503
     response = Response(snapshot.sent_jpeg, mimetype="image/jpeg")
     response.headers["X-Snapshot-Id"] = snapshot.snapshot_id
     response.headers["X-Source-Width"] = str(snapshot.source_width_px)
@@ -414,9 +507,15 @@ def api_stream_gcps_apply():
         return jsonify({"ok": False, "error": "request body must be a JSON object"}), 400
     try:
         pipeline_config = build_pipeline_config(body)
-        _apply_pipeline_config(pipeline_config, body["snapshot_id"])
+        if not _preview_is_fresh():
+            raise GcpApplyError(503, "the camera is not live", CAMERA_NOT_LIVE)
+        with _gcp_apply_lock:
+            _apply_pipeline_config(pipeline_config, body["snapshot_id"])
     except GcpApplyError as failure:
-        return jsonify({"ok": False, "error": failure.reason}), failure.status
+        rejection_body = {"ok": False, "error": failure.reason}
+        if failure.rejection_code is not None:
+            rejection_body["code"] = failure.rejection_code
+        return jsonify(rejection_body), failure.status
     return jsonify({"ok": True})
 
 
@@ -427,47 +526,108 @@ def _apply_pipeline_config(pipeline_config, snapshot_id):
         running_batch_duration_s = session["batch_duration_s"]
         running_pipeline_config = session["_pipeline_config"]
         running_candidate = session["_gcp_candidate"]
+        running_stop_event = session["_stop_event"]
     if session_status == "stopping":
         raise GcpApplyError(503, "the session is stopping; try again shortly")
     saved_state = load_station_state()
     if session_status != "running":
         if saved_state is None:
-            raise GcpApplyError(503, "no camera address is saved on the box")
+            raise GcpApplyError(503, "no camera address is saved on the box", NO_STATION_SETUP)
         if not _check_ffmpeg():
             raise GcpApplyError(503, "ffmpeg not found on the box")
 
-    if session_status == "running":
-        previous_pipeline_config, unproven_candidate = running_pipeline_config, running_candidate
-    else:
-        previous_pipeline_config = saved_state["pipeline_config"]
-        unproven_candidate = saved_state.get("gcp_candidate")
-    if unproven_candidate:
-        gcp_candidate = {
-            "id": new_gcp_candidate({})["id"],
-            "previous_pipeline_config": unproven_candidate["previous_pipeline_config"],
-        }
-    elif previous_pipeline_config:
-        gcp_candidate = new_gcp_candidate(previous_pipeline_config)
-        keep_previous_reference_for_candidate()
-    else:
-        gcp_candidate = None
-
-    _install_gcp_reference(snapshot_id)
-    if session_status == "running":
-        with session_lock:
-            session["_pipeline_config"] = pipeline_config
-            session["_gcp_candidate"] = gcp_candidate
-        save_station_state(
-            running_rtsp_url, running_batch_duration_s, pipeline_config, running=True, gcp_candidate=gcp_candidate
-        )
-        _slog(f"GCPs from snapshot {snapshot_id} applied to the running session")
-        return
+    reference_files_before_apply = _read_gcp_reference_files()
+    reference_paths_changed_by_apply = set()
+    session_switched_to_new_config = False
     try:
-        _launch_session(
-            saved_state["rtsp_url"], saved_state["batch_duration_s"], pipeline_config, gcp_candidate=gcp_candidate
-        )
-    except OSError as failure:
-        raise GcpApplyError(503, f"could not start processing: {failure}") from failure
+        if session_status != "running":
+            with session_lock:
+                if session["status"] in ("running", "stopping"):
+                    raise GcpApplyError(503, "the session started or is stopping; try again")
+                session["_gcp_candidate"] = None
+        if session_status == "running":
+            previous_pipeline_config, unproven_candidate = running_pipeline_config, running_candidate
+        else:
+            previous_pipeline_config = saved_state["pipeline_config"]
+            unproven_candidate = saved_state.get("gcp_candidate")
+        if unproven_candidate:
+            gcp_candidate = {
+                "id": new_gcp_candidate({})["id"],
+                "previous_pipeline_config": unproven_candidate["previous_pipeline_config"],
+            }
+        elif previous_pipeline_config:
+            gcp_candidate = new_gcp_candidate(previous_pipeline_config)
+            reference_paths_changed_by_apply.add(streaming_config.GCP_REFERENCE_PREVIOUS_PATH)
+            keep_previous_reference_for_candidate()
+        else:
+            gcp_candidate = None
+
+        if session_status == "running":
+            with session_lock:
+                if session["status"] != "running" or session["_stop_event"] is not running_stop_event:
+                    raise GcpApplyError(503, "the session stopped; try again")
+                reference_paths_changed_by_apply.add(GCP_REFERENCE_PATH)
+                _install_gcp_reference(snapshot_id)
+                session["_pipeline_config"] = pipeline_config
+                session["_gcp_candidate"] = gcp_candidate
+                session_switched_to_new_config = True
+                try:
+                    save_station_state(
+                        running_rtsp_url, running_batch_duration_s, pipeline_config, running=True,
+                        gcp_candidate=gcp_candidate,
+                    )
+                except OSError as failure:
+                    raise GcpApplyError(
+                        500, f"the new settings are in use but were not saved on the box: {failure}"
+                    ) from failure
+        else:
+            reference_paths_changed_by_apply.add(GCP_REFERENCE_PATH)
+            _install_gcp_reference(snapshot_id)
+            try:
+                _launch_session(
+                    saved_state["rtsp_url"], saved_state["batch_duration_s"], pipeline_config,
+                    gcp_candidate=gcp_candidate,
+                )
+            except SessionAlreadyRunningError as failure:
+                raise GcpApplyError(503, "the session is already starting; try again") from failure
+            except SessionStateNotSavedError as failure:
+                session_switched_to_new_config = True
+                raise GcpApplyError(500, str(failure)) from failure
+            except OSError as failure:
+                raise GcpApplyError(503, f"could not start processing: {failure}") from failure
+    except BaseException:
+        if not session_switched_to_new_config:
+            _restore_gcp_reference_files_or_log({
+                reference_path: reference_jpeg
+                for reference_path, reference_jpeg in reference_files_before_apply.items()
+                if reference_path in reference_paths_changed_by_apply
+            })
+        raise
+    if session_status == "running":
+        _slog(f"GCPs from snapshot {snapshot_id} applied to the running session")
+
+
+def _read_gcp_reference_files():
+    reference_files = {}
+    for reference_path in (GCP_REFERENCE_PATH, streaming_config.GCP_REFERENCE_PREVIOUS_PATH):
+        try:
+            reference_files[reference_path] = reference_path.read_bytes()
+        except FileNotFoundError:
+            reference_files[reference_path] = None
+    return reference_files
+
+
+def _restore_gcp_reference_files_or_log(reference_files):
+    for reference_path, reference_jpeg in reference_files.items():
+        try:
+            if reference_jpeg is None:
+                reference_path.unlink(missing_ok=True)
+                continue
+            temporary_reference = reference_path.with_suffix(".restore.tmp")
+            temporary_reference.write_bytes(reference_jpeg)
+            os.replace(temporary_reference, reference_path)
+        except OSError as failure:
+            _slog(f"Could not put {reference_path.name} back after a failed GCP apply: {failure}")
 
 
 def _install_gcp_reference(snapshot_id):
@@ -475,7 +635,7 @@ def _install_gcp_reference(snapshot_id):
     try:
         write_file_durably(GCP_REFERENCE_PATH, stored_snapshot.read_bytes())
     except OSError as failure:
-        raise GcpApplyError(404, "the box no longer holds that snapshot") from failure
+        raise GcpApplyError(404, "the box no longer holds that snapshot", SNAPSHOT_EXPIRED) from failure
 
 
 @app.route("/api/results/outbox", methods=["GET"])
@@ -535,7 +695,11 @@ def api_sensor_config_save():
     data = request.get_json(force=True)
     if not isinstance(data, dict):
         return jsonify({"error": "Expected JSON object"}), 400
-    SENSOR_CONFIG_PATH.write_text(json.dumps(data, indent=2))
+    try:
+        save_sensor_settings_keeping_enabled(SENSOR_CONFIG_PATH, data)
+    except OSError as failure:
+        _slog(f"Sensor settings not saved: {failure}")
+        return jsonify({"error": f"Sensor settings could not be saved: {failure}"}), 500
     return jsonify({"ok": True})
 
 
@@ -543,7 +707,8 @@ def api_sensor_config_save():
 def api_sensor_test():
     sensor_cfg = request.get_json(force=True)
     try:
-        distance_m, raw = read_sensor_once(sensor_cfg)
+        with sensor_read_lock:
+            distance_m, raw = read_sensor_once(sensor_cfg)
         return jsonify({"ok": True, "value_m": distance_m, "value_raw": raw, "unit": sensor_cfg.get("unit", "m")})
     except RuntimeError as e:
         return jsonify({"ok": False, "error": str(e)})
@@ -573,6 +738,8 @@ def _resume_saved_session():
 
 if __name__ == "__main__":
     ensure_dirs()
+    migrate_legacy_sensor_settings()
+    start_water_level_sensor_reader()
     _resume_saved_session()
     banner = "\n".join([
         "",

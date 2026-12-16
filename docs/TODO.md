@@ -2,6 +2,14 @@
 
 ---
 
+## Platform `box_events` table
+
+On the platform side, later: a `box_events` table recording timeouts, GCP changes (applied and
+rejected), restarts, and box on/off taken from AWS IoT presence events
+(`$aws/events/presence/...`). Details in `docs/PR5_FOLLOWUP_PROPOSALS.md` item 4.
+
+---
+
 ## Integrate P₃ auto-framestep from quasi-automated pipeline
 
 **RESOLVED by the quasi-v2 pipeline swap.** The pipeline in `rtsp/piv/` is now quasi-v2

@@ -1,0 +1,2 @@
+class GcpGeometryError(RuntimeError):
+    pass

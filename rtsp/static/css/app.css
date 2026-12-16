@@ -722,3 +722,6 @@ html, body {
 .fitness-badge.ok      { background: rgba(61,185,123,0.12); color: #15803d; }
 .fitness-badge.low     { background: var(--warn-100); color: #b45309; }
 .fitness-badge.invalid { background: rgba(208,89,78,0.12); color: var(--err-400); }
+
+.sensor-fault-banner { background: var(--warn-100); border-bottom: 1px solid var(--warn-400); color: #b45309; font-weight: 600; font-size: 13px; padding: 8px 16px; text-align: center; }
+.sensor-fault-banner[hidden] { display: none; }
