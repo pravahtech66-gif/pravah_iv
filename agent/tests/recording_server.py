@@ -20,7 +20,7 @@ class RecordingServer:
                 self.end_headers()
                 self.wfile.write(response_body)
 
-            do_POST = do_GET = do_DELETE = handle_any_method
+            do_POST = do_GET = do_DELETE = do_PUT = handle_any_method
 
             def log_message(self, *arguments):
                 pass

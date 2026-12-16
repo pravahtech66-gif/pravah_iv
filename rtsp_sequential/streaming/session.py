@@ -36,6 +36,8 @@ _SESSION_DEFAULTS: dict = {
     "_gcp_candidate": None,
     "_save_next_batch": False,
     "_capture_times": {},
+    "_camera_replacement_count": 0,
+    "_clip_camera_replacement_counts": {},
 }
 
 session: dict = copy.deepcopy(_SESSION_DEFAULTS)
@@ -58,6 +60,7 @@ _snapshot_rec_lock = threading.Lock()
 def _reset_session() -> None:
     global session
     new = copy.deepcopy(_SESSION_DEFAULTS)
+    new["_camera_replacement_count"] = session["_camera_replacement_count"]
     session.update(new)
 
 

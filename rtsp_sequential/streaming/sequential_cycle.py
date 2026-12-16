@@ -97,6 +97,8 @@ def _record_and_hand_over_clip(rtsp_url: str, stop_event: threading.Event) -> bo
             return False
         duration_s = session["batch_duration_s"]
         batch_idx = session["batch_index_recording"]
+        rtsp_url = session["rtsp_url"] or rtsp_url
+        clip_camera_replacement_count = session["_camera_replacement_count"]
 
     clip = STREAM_TMP / f"batch_{batch_idx}.mp4"
     capture_started_at = time.time()
@@ -108,6 +110,12 @@ def _record_and_hand_over_clip(rtsp_url: str, stop_event: threading.Event) -> bo
     if stop_event.is_set():
         _cleanup_file(clip)
         return False
+    with session_lock:
+        camera_was_replaced = session["_camera_replacement_count"] != clip_camera_replacement_count
+    if camera_was_replaced:
+        _slog(f"Batch {batch_idx}: the camera address changed while recording — clip discarded")
+        _cleanup_file(clip)
+        return True
 
     verdict = check_clip_integrity(clip, duration_s, run_decode_check=False) if captured else None
     reason = _rejection_reason(captured, verdict)
@@ -121,6 +129,7 @@ def _record_and_hand_over_clip(rtsp_url: str, stop_event: threading.Event) -> bo
     _slog(f"Batch {batch_idx}: done — {verdict.metrics['frames']} frames")
     with session_lock:
         session["_capture_times"][batch_idx] = (capture_started_at, capture_finished_at)
+        session["_clip_camera_replacement_counts"][batch_idx] = clip_camera_replacement_count
         batch_ready_event = session["_batch_ready_event"]
     batch_finished_event.clear()
     enqueue_clip(clip, batch_idx)

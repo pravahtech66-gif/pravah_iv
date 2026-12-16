@@ -237,3 +237,85 @@ def test_a_cycle_left_over_from_an_earlier_session_does_not_stop_the_new_one(cyc
 
     with session_lock:
         assert session["status"] == "running"
+
+
+def test_a_clip_recorded_while_the_camera_was_replaced_is_dropped_and_the_next_uses_the_new_camera(
+        cycle_environment, monkeypatch):
+    _, stop_event, _ = cycle_environment
+    captured_addresses = []
+    with session_lock:
+        session["rtsp_url"] = "rtsp://old"
+
+    def capture_during_which_the_camera_is_replaced(rtsp_url, duration_s, dest, stop):
+        captured_addresses.append(rtsp_url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"clip")
+        with session_lock:
+            session["rtsp_url"] = "rtsp://new"
+            session["_camera_replacement_count"] += 1
+        if len(captured_addresses) == 2:
+            stop_event.set()
+        return True
+
+    enqueued = []
+    monkeypatch.setattr(sequential_cycle, "_capture_clip", capture_during_which_the_camera_is_replaced)
+    monkeypatch.setattr(sequential_cycle, "enqueue_clip", lambda clip, batch_idx: enqueued.append(batch_idx))
+
+    sequential_cycle._sequential_cycle_thread("rtsp://old", stop_event)
+
+    assert captured_addresses == ["rtsp://old", "rtsp://new"]
+    assert enqueued == []
+
+
+def test_each_clip_carries_the_camera_replacement_count_it_was_recorded_under(cycle_environment, monkeypatch):
+    _, stop_event, _ = cycle_environment
+    with session_lock:
+        session["rtsp_url"] = "rtsp://old"
+
+    def check_during_which_the_camera_is_replaced(path, duration, run_decode_check=False):
+        with session_lock:
+            session["rtsp_url"] = "rtsp://new"
+            session["_camera_replacement_count"] += 1
+        return IntegrityVerdict(passed=True, metrics={"frames": 1500})
+
+    monkeypatch.setattr(sequential_cycle, "check_clip_integrity", check_during_which_the_camera_is_replaced)
+    monkeypatch.setattr(sequential_cycle, "enqueue_clip", lambda clip, batch_idx: stop_event.set())
+
+    sequential_cycle._sequential_cycle_thread("rtsp://old", stop_event)
+
+    with session_lock:
+        assert session["_clip_camera_replacement_counts"] == {0: 0}
+
+
+def test_a_clip_spanning_a_replacement_with_the_same_address_is_dropped_and_the_next_is_kept(
+        cycle_environment, monkeypatch):
+    from streaming import camera_address
+    _, stop_event, _ = cycle_environment
+    with session_lock:
+        session["rtsp_url"] = "rtsp://camera/test"
+        session["_pipeline_config"] = {"h_a": 0.5}
+    captured_addresses = []
+
+    def capture_during_which_the_same_address_is_sent_again(rtsp_url, duration_s, dest, stop):
+        captured_addresses.append(rtsp_url)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"clip")
+        if len(captured_addresses) == 1:
+            camera_address.replace_camera_address("rtsp://camera/test")
+        return True
+
+    enqueued = []
+
+    def enqueue_and_stop(clip, batch_idx):
+        enqueued.append(batch_idx)
+        stop_event.set()
+
+    monkeypatch.setattr(sequential_cycle, "_capture_clip", capture_during_which_the_same_address_is_sent_again)
+    monkeypatch.setattr(sequential_cycle, "enqueue_clip", enqueue_and_stop)
+
+    sequential_cycle._sequential_cycle_thread("rtsp://camera/test", stop_event)
+
+    assert captured_addresses == ["rtsp://camera/test", "rtsp://camera/test"]
+    assert enqueued == [0]
+    with session_lock:
+        assert session["_clip_camera_replacement_counts"] == {0: 1}
