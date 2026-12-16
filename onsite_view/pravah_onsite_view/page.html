@@ -37,10 +37,10 @@ function showPicture() {
   picture.src = "/live?viewer=" + viewerId + "&started=" + startedAt;
 }
 
-function showStopped() {
+function showStopped(text) {
   view.hidden = true;
   again.hidden = false;
-  message.textContent = "The picture stopped.";
+  message.textContent = text;
   picture.removeAttribute("src");
 }
 
@@ -56,19 +56,29 @@ async function checkPicture() {
   }
   clearTimeout(giveUpTimer);
   if (!showing && again.hidden && Date.now() - startedAt > 15000) {
-    showStopped();
+    showStopped("The picture stopped. Measurement resumes.");
   }
 }
 
-picture.addEventListener("error", () => { if (picture.getAttribute("src")) showStopped(); });
+picture.addEventListener("error", () => { if (picture.getAttribute("src")) showStopped("The picture stopped. Measurement resumes."); });
 again.addEventListener("click", showPicture);
-const checks = setInterval(checkPicture, 3000);
+setInterval(checkPicture, 3000);
+let lastTouchSentAt = 0;
+function reportTouch() {
+  const now = Date.now();
+  if (now - lastTouchSentAt < 20000) return;
+  lastTouchSentAt = now;
+  fetch("/touch", { method: "POST" }).catch(() => {});
+}
+["touchstart", "pointerdown", "scroll", "keydown"].forEach((name) => {
+  document.addEventListener(name, reportTouch, { passive: true });
+});
 document.getElementById("done").addEventListener("click", async () => {
-  clearInterval(checks);
-  picture.removeAttribute("src");
-  await fetch("/done", { method: "POST" });
-  document.body.innerHTML = "<p>Done. Wi-Fi is turning off and measurement resumes.</p>" +
-    "<p>If you moved the camera, new ground control points are needed.</p>";
+  showStopped("Done. Measurement resumes. If you moved the camera, new ground control points are needed.");
+  try {
+    await fetch("/done", { method: "POST" });
+  } catch (failure) {
+  }
 });
 showPicture();
 </script>
