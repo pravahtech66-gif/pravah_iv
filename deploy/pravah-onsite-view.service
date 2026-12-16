@@ -5,7 +5,6 @@ Wants=NetworkManager.service
 
 [Service]
 User=pravah
-SupplementaryGroups=input
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 WorkingDirectory=/opt/pravah/onsite_view
 ExecStartPre=+/usr/sbin/nft -f /etc/pravah/onsite-view.nft

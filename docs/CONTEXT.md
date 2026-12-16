@@ -1577,43 +1577,41 @@ A person at the station, with no platform access, aims the camera from a phone.
   The camera is then only asked for one stream; `CAMERA_RELEASE_WAIT_S` gives the capture time to let go.
 - **5 pictures a second, 960 px wide** (`LIVE_VIEW_FRAMES_PER_SECOND`, `LIVE_VIEW_WIDTH_PX`): enough to aim
   a camera, on a box that may still be measuring the previous clip.
-- **Wi-Fi turns on** when the service starts within 5 minutes of power-up, and on a press of the power button.
-  **It turns off** on Done, after 10 minutes without a visit, or 30 minutes in all.
+- **The Wi-Fi is always on.** The NetworkManager connection `pravah-onsite` autoconnects, so the box's own network is up
+  whenever the box is, and `pravah-onsite-view` serves the page all the time. Nothing in the code turns the Wi-Fi on or
+  off, and there is no power button handling: a phone gets no internet through the box, so there is nothing to
+  protect by switching it off. The cost is that anyone in range who has the Wi-Fi password, which is on the cabinet label, can pause
+  measurement by opening the page and touching it, and can keep it paused; they reach nothing else on the box. The service binds `10.42.0.1`, which exists only once the Wi-Fi is up; until then the
+  bind fails, the service exits and `Restart=always` starts it again every 5 s.
 - **One address on every box, `http://pravah.lan/camera/calibrate`.** The box's own `dnsmasq` answers
   for the name (`deploy/pravah-onsite-view.dnsmasq.conf`), so no domain or internet is needed; the Wi-Fi
   name tells boxes apart. A dotted name because phone browsers may search for a bare word. Port 80, so no
   port is typed, which is what `CAP_NET_BIND_SERVICE` is for.
 - **A separate service** (`pravah-onsite-view`), so the app keeps listening only on the box itself. The page is
-  served only while Wi-Fi is on, on the Wi-Fi address, and has no controls but Done.
-- **Three presses within 3 s shut the box down** (`PressCounter`). Presses are counted by the time the kernel
-  stamped on them, so presses made while Wi-Fi is still coming on are not lost. Two reports within 0.1 s are
-  one press, in case both button devices report it. The stamps use the monotonic clock, and recorded presses
-  stamped later than the newest one are dropped: on the wall clock a correction backwards let one tap finish
-  an old count and shut the box down. Holding is not used: the button may report no release,
-  and a long hold cuts the power anyway. There is no shutdown from the platform, because nothing remote can
-  start the box again.
-- **Both power button devices are read**, because a PC has two and either may report the press.
-  `HandlePowerKey=ignore` stops the press from shutting the box down; holding the button still cuts power.
+  served on the Wi-Fi address only, and has no controls but Done and Show picture.
+- **A viewing ends on Done or after 10 minutes without a touch** (`LONGEST_IDLE_SECONDS` in `page_server.py`). The
+  page reports a touch (`touchstart`, `pointerdown`, `scroll`, `keydown`) to `POST /touch` at most every 20 s. Opening
+  the picture counts as a touch. Loading the page and the page's `/status` poll do not: a forgotten tab keeps
+  polling and streaming, so only a real touch can count as someone being there. `PageServer.page_is_idle`
+  is checked between pieces of the picture, and when it is true, or after Done, the relay closes the
+  connection to the app, which ends the app's stream and so resumes measurement. The page then shows "The picture
+  stopped. Measurement resumes." with a Show picture button, so a person who is still aiming can start again.
+- **Done does not touch the Wi-Fi.** `POST /done` only ends the picture streams (`end_picture_streams`), so a phone that
+  loads the page afterwards starts a new viewing.
+- **The app still ends a stream by itself after 30 minutes** (`LIVE_VIEW_LONGEST_S`) and after 10 s of camera
+  silence (`LIVE_VIEW_LONGEST_SILENCE_S`). The 30 minutes is a limit on one stream, not on the Wi-Fi: someone
+  touching the page continuously is cut off at 30 minutes and can tap Show picture. It is a safety net for a relay
+  that is stuck.
 - **Nothing may stall for good.** A phone that stops reading is dropped after 10 s
-  (`PageRequestHandler.timeout`), a camera that sends nothing after 10 s (`LIVE_VIEW_LONGEST_SILENCE_S`),
-  `nmcli` gives up before the command is killed (`--wait 20`), and a Wi-Fi that would not turn off is retried.
-- **A Wi-Fi that keeps refusing to turn off is retried at most once a minute** (`WIFI_OFF_RETRY_SECONDS` in
-  `OnsiteViewController.stop_viewing_if_window_closed`). The first retry comes on the next loop; after that,
-  each `nmcli` call can take up to 30 s and logs an error, so retrying on every 1 s loop would keep the
-  button loop busy and fill the log. A success clears the wait.
-- **Stopping the service still tries to turn off a Wi-Fi left on** (`OnsiteViewController.stop_viewing`),
-  even when no page is being served, so a restart or stop does not leave the network up once more.
+  (`PageRequestHandler.timeout`), and a camera that sends nothing after 10 s.
 - **The page asks whether its picture is still arriving**, because a phone browser can keep showing the last
   frame of a stream that ended, and someone would aim the camera by it.
 - **The firewall** (`deploy/pravah-onsite-view.nft`) lets a phone reach only the page, DHCP and DNS. The box
   forwards nothing between any ports, so a phone cannot reach the camera or the router, or browse over the SIM (only its name lookups are passed
   on by `dnsmasq`), and
   the forwarding that shared mode switches on does not turn the box into a router. It is loaded before the
-  service starts, so without `nftables` the Wi-Fi never comes on.
-- **The polkit rule** (`deploy/pravah-onsite-view.rules`) is granted to the user `pravah`, not to this
-  service. Every process running as `pravah` may power the box off (`login1.power-off` and
-  `power-off-multiple-sessions`) and turn any network connection on and off and share Wi-Fi
-  (`NetworkManager.network-control` and `wifi.share.protected`). That includes `pravah-agent`, which acts on
-  remote MQTT commands, and `pravah-app`. No code in `agent/` or the app powers the box off or changes a
-  network connection today; a change that adds such code there would get these permissions without any
-  further setup.
+  service starts, so without `nftables` the page is never served.
+- **No polkit rule and no power button handling.** The service needs no permission to switch the network or power the box
+  off, and the box keeps the operating system's default for the power button: one press shuts it down. Nothing in the
+  box code reads the button. The platform can restart a box but nothing remote can start one that is off, so an
+  accidental press at the station turns a box off until someone starts it.
