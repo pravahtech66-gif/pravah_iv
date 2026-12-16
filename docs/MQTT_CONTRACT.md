@@ -56,9 +56,12 @@ Topic: `pravah/boxes/{boxId}/ping/reply`
 {
   "requestId": "6f1c2b1e-3a4d-4f7e-9b2a-1c0d5e6f7a8b",
   "status": 200,
-  "boxTime": "2026-12-04T10:15:30.410Z"
+  "boxTime": "2026-12-04T10:15:30.410Z",
+  "bootId": "0d9f1c4e-7a2b-4c1d-9e3f-5b6a7c8d9e0f"
 }
 ```
+
+- `bootId` changes every time the box starts, and only then. A box that cannot read it leaves it out.
 
 - `requestId` is copied from the request unchanged, as a string. The platform sends a UUID and
   matches replies on it.
@@ -291,6 +294,60 @@ usable clip" and should NOT ask for new GCPs. `fitnessReasons` says which; after
 measurement, `fitnessScore` and `fitnessStatus` are `null`. If GCPs applied just before the change had not yet measured a clip, a failure reports `gcp_rejected`
 first, as described under Results. A similar view with a different lens can pass these checks, so after a camera change the platform should ask the user to
 confirm the GCPs on a new snapshot.
+
+## Restart
+
+Reboots the box. The app and agent start again on their own, and a measurement session that was running
+resumes. The clip being recorded and clips waiting to be measured are lost; ground control points and
+results not yet acknowledged are kept.
+
+### Request: platform → box
+
+Topic: `pravah/boxes/{boxId}/restart/request`
+
+```json
+{ "requestId": "4c2a9e10-7b1d-4c55-8f0e-1a2b3c4d5e6f", "sentAt": "2026-12-14T10:15:30.120Z" }
+```
+
+Unlike other requests, `sentAt` is required, with a time zone: the box ignores a restart without it, or
+one more than 15 seconds before the box's own time, without replying. A `sentAt` more than 15 seconds
+after the box's own time is answered with 425 (below).
+
+### Reply: box → platform
+
+Topic: `pravah/boxes/{boxId}/restart/reply`
+
+```json
+{ "requestId": "4c2a9e10-7b1d-4c55-8f0e-1a2b3c4d5e6f", "status": 200, "reason": "restarting" }
+```
+
+| `status` | Meaning |
+|---|---|
+| 200 | The box is about to reboot. |
+| 503 | The box is not permitted to reboot itself and stays up (`reboot_not_permitted`). |
+| 429 | The box booted less than 30 minutes ago (`restart_too_soon`). The box stays up; ask again later. |
+| 409 | The system package manager is running (`package_upgrade_running`). The box stays up; ask again later. |
+| 425 | The request's `sentAt` is more than 15 seconds ahead of the box's clock, so the box clock is behind (`clock_skew`). The reply also carries `clockSkewSeconds`, the whole seconds `sentAt` is ahead. The box stays up. |
+
+The box checks in this order: permission (503), then uptime (429), then package manager (409). The first
+refusal that applies is the one sent. The 425 comes before all of them, from the `sentAt` check, and
+nothing else is checked after it.
+
+Only a box clock that is behind is reported. A request whose `sentAt` is more than 15 seconds in the box's
+past still gets no reply: it could be an old request replayed, or a box clock that is ahead, and the box
+cannot tell which. The platform treats a missing reply together with an unchanged `bootId` as failed.
+
+The 30-minute rule keeps a box that is already restarting, or whose restart did not fix it, from being
+rebooted again in a loop. Only a 200 is followed by a reboot.
+
+A 200 is sent before the reboot, so it does not prove the box came back. The platform confirms that by
+pinging until a reply's `bootId` differs from the one it had before, within a few minutes of the 200. A
+`bootId` that has not changed by then means the restart failed; the platform treats it as failed and does
+not send the request again by itself.
+
+The platform must not retry a restart request on its own, whether no reply came or the reply was lost:
+every fresh request the box receives reboots it again. A restart is confirmed only by a changed `bootId`
+in a later ping reply, never by sending the request again.
 
 ## Results
 
