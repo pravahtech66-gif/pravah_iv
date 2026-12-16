@@ -1,0 +1,21 @@
+[Unit]
+Description=Pravah on-site camera view over Wi-Fi
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+User=pravah
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+WorkingDirectory=/opt/pravah/onsite_view
+ExecStartPre=+/usr/sbin/nft -f /etc/pravah/onsite-view.nft
+ExecStart=/usr/bin/python3 -m pravah_onsite_view
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=multi-user.target

@@ -371,8 +371,31 @@ detects camera movement against the GCP reference frame.
     water, so they're excluded from texture sampling.
   - `FLAT_STD = 3.0`: grey-level std below this is sensor noise, nothing trackable.
   - `SATURATED_GREY = 250`: pixels this bright are clipped glare with no pattern.
-- `_read_frame_pairs`: decodes sequentially rather than seeking, because "seeking is slow and
-  inexact on H.264"; stops decoding once the last needed frame is reached.
+- `_read_frame_pairs`: reads the 24 wanted frames one of two ways and returns the same frames
+  either way. The original method decodes every frame up to the last wanted one (`grab()` for the
+  rest) because OpenCV seeking is inexact on some clips; that method is still the default and the
+  fallback (`_grey_frames_in_sequence`).
+  - `_grey_frames_by_seeking` seeks (`CAP_PROP_POS_FRAMES`) straight to a wanted frame only when a
+    keyframe lies between the current position and that frame, otherwise it keeps decoding forward.
+    It decodes roughly a third of the frames or fewer on a camera with a one-second keyframe
+    interval. On the Intel N150 box, with the 2592x1944 test clip and a one-second keyframe
+    interval, the whole fitness check took 27 s for 60 s of video and 39 s for 90 s with sequential
+    reading, against 11 s and 10 s with seeking.
+  - It is used only when `_regular_clip_keyframes` says seeking is exact: `ffprobe` must report
+    exactly as many packets as OpenCV's frame count, and no interval between consecutive frames may
+    exceed `MAX_FRAME_INTERVAL_RATIO` (1.5) times the median. A clip with even one missing frame fails
+    that test because OpenCV seeks by timestamp, and with a timestamp gap it returned different
+    frames from the sequential method in a measurement (14 of 24 frames differed).
+  - It is used only when `_seeking_saves_decoding` expects to decode at most
+    `MAX_SEEK_DECODED_FRACTION` (0.5) of the frames sequential reading would. Long keyframe
+    intervals and intra-refresh streams (no keyframes) fail this and are read in sequence, since
+    seeking one of those took 32 s against 2 s in a measurement.
+  - After every seek-read the capture position must equal the expected frame number, otherwise the
+    seeking attempt is abandoned and the clip is read in sequence. This is a guard against a wrong
+    frame, not the main protection: the regularity test above is.
+  - Measured identical on the Rishikesh clips and on re-encodes with closed GOP, B-frames, open GOP,
+    intra-refresh and all-intra: every compared frame was bit-identical (maximum pixel difference 0),
+    and `assess_clip_fitness` returned equal verdicts.
 - `_score_surface`: a pattern that vanished completely between the two frames of a pair (zero std
   in the second frame) counts as correlation `0.0` rather than undefined — "a pattern that vanished
   completely has not 'stayed put'".
@@ -424,7 +447,9 @@ without the app: which camera settings, which software version, what the integri
 said, and the water level the LSPIV run assumed.
 
 - `mask_url_password`: `rtsp://user:secret@host/...` → `rtsp://user:***@host/...` — the manifest
-  and API responses never leak the camera password.
+  and API responses never leak the camera password. It splits the address at the last `@` itself instead of using
+  `urlsplit`, which raises on a `[` or `]` in the password and cuts the password short at `#`, `?` or `/`; the
+  masked address is written to the log as capture starts, so it must never raise and never show part of a password.
 - `manifest_path.write_text(..., default=str)`: fitness metrics may hold numpy scalars, which
   `json.dumps` can't serialize directly — `default=str` degrades them instead of crashing the
   write.
@@ -543,6 +568,8 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
 - **Written on every successful start** (local or remote) and marked `running: false` by
   `api_stream_stop`, so an operator's stop is not undone by the next boot, while a crash or power cut
   (which never reaches the stop route) leaves `running: true` and is resumed.
+- **Flushed to disk, then renamed** (`durable_write.write_file_durably`: temporary file, `fsync`, `os.replace`,
+  `fsync` of the folder), so a power cut just after a save cannot leave an empty or missing file.
 - **Atomic write** (temporary file plus `os.replace`): a power cut mid-write must leave the old file,
   not a half-written one that would stop the app resuming.
 - **It contains the camera password** inside `rtsp_url`. That is how the local UI already uses it
@@ -641,6 +668,13 @@ Manual recording: holds the recorder's buffer between Start and Stop, then saves
   `gcp_rejected` report.
 - **The processor passes its `stop_event`** (`session_stop_event`); a clip from a session that is no
   longer the current one changes nothing. Callers that pass none skip that check.
+- **Settling after Stop keeps the station stopped.** A clip that finishes after Stop still confirms or rejects its
+  candidate, and the state is saved with `running: false` when the session is stopping or stopped. The save happens
+  under `session_lock`, and in `rtsp_sequential/` every other writer of the state file (start, Stop, clip-length change,
+  GCP apply) also reads the session and writes the file under that lock, so a Stop cannot land between another
+  writer's status read and its write. In `rtsp/` the Stop route still calls `mark_station_stopped` outside the lock.
+- **A disk failure while rejecting is logged, not raised.** `reject_gcp_candidate` is called from the processor's
+  error handler, where an exception would end the processor thread while capture carried on.
 - **No fallback for the very first GCP set**: with no previous config there is nothing to go back to,
   so a failing first set behaves as before (each clip errors in the log).
 
@@ -750,6 +784,73 @@ same list (`local_app_client.KNOWN_REJECTION_CODES`); add a code to both and to
   session's camera height; each clip also logs the `h_a` it was given (`apply_latest_water_level`).
 - **`read_clock_epoch_seconds`** is `time.time`, held in a module name so tests can fix the clock
   without patching `time` for the whole process.
+
+## rtsp/streaming/durable_write.py
+
+- **Used for everything a power cut must not lose:** the station state file and both reference photos. The folder
+  `fsync` is skipped on Windows, where a folder cannot be opened that way and `rtsp/` still has to run.
+
+## rtsp/streaming/log_redaction.py
+
+- **The camera password must not reach a log.** The web pages pass the camera address as `?rtsp_url=` to the probe,
+  snapshot, live and camera-settings routes, and the web server logs each request line, so a filter on its logger
+  replaces the value with `***`. Lines the app writes itself use `mask_url_password`. The value ends only at `&` or
+  a space: the web server decodes some characters before logging, so a quote mark in the password appears as itself.
+- **Not covered:** ffmpeg's own `ffmpeg.log` in the recorder buffer can name the address in a connection error. It
+  stays in the work directory and is never copied to the system journal.
+
+## rtsp_sequential/streaming/single_frame.py
+
+- **Why:** the box app stops the always-on recorder while a session runs, so no preview picture is being refreshed
+  and the platform's snapshot request used to be refused. When the preview is stale the snapshot route now opens the
+  camera for one picture, only when asked, using the running session's address or the saved one.
+- **It opens a second camera connection while the box may be processing a clip.** The cost is one decoded frame.
+- **`-skip_frame nokey`** keeps a half-decoded picture from being sent for marking points on. **`-analyzeduration
+  500000`** is required with it: without it ffmpeg spent its whole 5 s default analysing the stream (measured
+  5.2 s; with it 0.75 s at a 1 s keyframe interval and 3.3 s at 4 s, on a Mac against a local test stream).
+- **Timeout 4 s**, under the agent's 5 s wait on the local app. The platform waits 3 s by default
+  (`IOT_SNAPSHOT_TIMEOUT_SECONDS`), so a camera with a long keyframe interval can answer too late.
+
+## rtsp_sequential/streaming/camera_address.py
+
+- **Where the camera address comes from:** the saved station state, and until something is saved the
+  `PRAVAH_CAMERA_ADDRESS` setting (`/etc/pravah/app.env`, see `deploy/app.env.example`). It is a setting and not a
+  constant because it holds the camera password. The platform replaces it with the camera replace message; the
+  box has no screen for it.
+- **A new address is used only if it gives a picture**, so a mistyped one cannot take a working station down.
+- **Every replace message counts as a new camera,** even with the same address: a swapped camera is often set up
+  with the old one's address and password, and the marker goes away with the first successful measurement anyway.
+- **A replaced camera keeps the old GCPs and tries them.** The marker file `replaced_camera_unproven` is written
+  before the state (a power cut between the two leaves only a harmless marker) and removed by the first successful
+  measurement of a clip from the current address. While it exists, a measurement that fails or times out is
+  reported as `camera_replaced_unproven` (`_queue_replaced_camera_failure`), not `camera_moved`: night or fog
+  fails a clip just as a wrong view does, and `camera_moved` makes operators re-enter GCPs. The platform shows
+  "camera replaced, waiting for a usable clip" for it. A view that moved is caught by the camera check and still
+  reported as `camera_moved`.
+- **Clips are tied to a camera by `_camera_replacement_count`, not by address.** `replace_camera_address` raises the
+  count under the lock; the cycle notes the count when a recording starts, drops a clip whose count changed while
+  it was recorded, and hands the count to the processor. Only a clip with the current count settles the marker
+  (`mark_camera_proven`) or is reported as the measurement failing on the replaced camera
+  (`clip_is_from_current_camera`). The reason does not blame the GCPs, because night or fog can be the cause. An address comparison cannot tell a swap to a camera set up with the old address
+  apart from no swap, and a replacement can land between the recording and the measurement. The count lives only
+  in memory: `_reset_session` carries it across a stream start so an old session's last clip cannot match a new
+  session's count; after a reboot no clip of the old camera is left, and the marker on disk is what survives.
+- **`replace_camera_address` always sets `session["rtsp_url"]`,** running or not. After a stop the last clip can
+  still be measured, and `confirm_gcp_candidate` / `reject_gcp_candidate` save the state with `session["rtsp_url"]`;
+  a stale address there would undo the replacement.
+- **If saving the state fails** after the marker was written, `replace_camera_address` removes the marker again,
+  unless it was already there from an earlier replacement that is still unproven, and the old camera stays.
+- **GCPs applied but not yet proven when the camera is replaced:** a failure on the new camera first rejects them
+  (`gcp_rejected`, previous GCPs back); the following clip then tries the previous ones.
+- **`station_change_lock`** makes replace, GCP apply, stop and clip length change take turns. Each reads the saved
+  state or the session and writes the state back, so without it one can write an old address or `running` over the
+  other's change. It is always taken before `session_lock`.
+- **The replacement log line has no address:** `mask_url_password` cannot mask a password that a camera takes in the
+  path or query.
+- **A state saved with `pipeline_config: {}`** is an address with no GCPs yet: nothing resumes from it, and the
+  first GCPs applied from the platform start the session.
+- **Known limit:** a new camera with a similar view, the same resolution and a different lens passes both checks
+  and gives a wrong discharge. The contract asks the platform to have the user confirm the GCPs after a change.
 
 ## rtsp/streaming/snapshot_recorder.py
 
@@ -1223,17 +1324,83 @@ fake pipeline thread ends by itself 2 s later.
 
 ---
 
-## rtsp/tests/component/ (test_clip_cutter.py, test_clip_integrity.py, test_recorder.py)
+## rtsp/tests/component/ (test_clip_cutter.py, test_clip_fitness_frame_reading.py, test_clip_integrity.py, test_recorder.py)
 
 - `test_clip_cutter.py` builds fake recorder runs with real ffmpeg (`testsrc` lavfi source,
   `-bf 0` to match the camera's no-B-frames profile), then renames pieces into the recorder's
   wall-clock naming scheme — verifies the join produces the exact expected frame count and a
   max-gap equal to one frame interval.
+- `test_clip_fitness_frame_reading.py` encodes `testsrc2` clips with real ffmpeg in five H.264 layouts
+  (closed GOP, B-frames, open GOP, intra-refresh, all-intra) and requires the seek-based reader to
+  return pixel-identical frames to the sequential reader and an equal `FitnessVerdict`. It also pins
+  the two cases where seeking must not be used: a clip with a missing frame, and one whose keyframes
+  are too far apart. Each test checks the seeking call actually succeeded, because the position
+  guard would otherwise hide a broken seek behind the sequential fallback.
 - `test_recorder.py`'s watchdog test stands a **real subprocess** in for ffmpeg (a Python process
   that writes nothing and exits on stdin `"q"`, mirroring ffmpeg's own graceful-quit protocol) to
   verify the stall-restart loop end-to-end without needing a camera. A regression test specifically
   covers `start_recording` no longer deleting the orphan's PID file before checking it (which used
   to let a crashed app's ffmpeg survive and give the camera two connections).
+
+---
+
+## rtsp_sequential/ (files laid over rtsp/ for a box that only runs the algorithm; see docs/SEQUENTIAL_MODE.md)
+
+- `streaming/config.py`: every temporary location (`RESULTS_ROOT`, `STREAM_TMP`, `RECORDINGS_DIR` and so `BUFFER_DIR`, `QUEUE_DIR`, `PREVIEW_PATH`) hangs off `WORK_DIR`, which is `PRAVAH_WORK_DIR` or `/dev/shm/pravah_work` (RAM) or the system temp directory. The saved station state, the GCP
+  reference photos and the results outbox hang off `STATE_DIR` on the disk instead (see `deploy/pravah-app.service`). Nothing
+  lands in the application folder, and no video is written to the box's disk. `MPLCONFIGDIR` is pointed there too so the chart library's font cache is not written to the
+  home folder. `clear_session_files` empties results, stream temp, queue and buffer but keeps the reference photo, because the wizard saves the photo
+  before the session starts; `clear_work_directory` removes everything and runs at a normal interpreter exit (Ctrl+C). systemd stops the
+  app with SIGTERM, which ends Python without running `atexit` handlers, so under the service the work directory stays in RAM until the next
+  session start clears the session folders or the box reboots.
+  `discard_unfinished_state_writes` runs once at start-up, before any writer, and removes the `*.tmp` files a power cut leaves in
+  `STATE_DIR`.
+- `streaming/session.py`: `batch_finished_event` is how the cycle knows the processor has finished a clip; `_clip_camera_replacement_counts` hands the camera replacement count each clip was recorded under (see `camera_address.py`), and `_capture_times` hands each clip's raw capture
+  start and end from the cycle thread to the processor. `session_was_replaced` is true when a later start has installed its own stop event.
+  A stop followed by a start while a clip is still being measured leaves the old processor running: without this check it deleted the new
+  session's queued clip (clip numbers restart at 0, so the names collide), signalled the new cycle and cleared the new session's folders.
+- `streaming/sequential_cycle.py`: replaces `batch_recorder._recorder_thread`. `CAPTURE_MARGIN_S = 5` records five seconds extra and a second stream-copy
+  pass trims to exactly the requested length, because a capture begins at the first keyframe and a clip of exactly the requested length would be rejected by
+  the "too short" integrity rule. The integrity check inside the cycle is the cheap one (`run_decode_check=False`) exactly as before; the full decode check still
+  runs in the processor. `FAILED_CAPTURE_BACKOFF_S = 5` only applies when no video arrived, a rejected clip is replaced immediately. `PROCESSING_WAIT_LIMIT_S = 1800`
+  is a safety limit. The processor's own pipeline timeout (five times the clip length) fires first for clips up to 360 s; above that the cycle can stop
+  waiting while the pipeline is still running. The loop never gives up: any unexpected error in one capture (a hung `ffprobe`, unreadable timestamps,
+  a full work directory) is logged by type and the next capture follows after the backoff, because a dead cycle thread would leave the session
+  "running" forever with the process alive, so systemd would not restart it. The start-up log line masks the camera password, since it goes to the
+  journal on every boot.
+- `streaming/sequential_cycle.py` reads the camera address from the session for every clip, so a replacement
+  needs no restart, and drops a clip whose address changed while it was recorded.
+- `streaming/processor.py` does not measure a clip whose resolution differs from the GCP reference photo: the
+  GCP pixel positions cannot apply to it, and the camera check could only say it was unable to compare.
+- `streaming/processor.py`: adds the raw phase timestamps and `rejected_reason` to results, reports clips rejected before the algorithm, empties the per-clip
+  result folder after every clip, signals `batch_finished_event` in `finally` so a failure can never leave the cycle waiting, and clears the session folders on exit. A processor whose
+  session was replaced does none of the signalling or clearing and adds nothing to the new session's results; its measurement is still queued for the
+  platform. New GCPs that are proved or rejected by a clip that finishes after Stop are still settled (see `gcp_candidate.py`). The overlay picture is
+  looked up by the clip's own name, so a picture written late by a timed-out run is never attached to the next result.
+  The audit-copy code stays; it never runs because the session's audit folder is always `None`.
+  `SESSION_RESULTS_MAX_COUNT = 1000`: `_record_session_result` keeps only the most recent 1000 results in `session["results"]`
+  (about 17 hours at one clip a minute) and drops the oldest, because the box runs for months without a restart and the list was
+  never trimmed. `/api/stream/results` returns at most that many, and `total_batches_processed` in the status poll stops at 1000.
+  The platform does not read this list; every result is queued in the outbox, which has its own cap. `rtsp/streaming/processor.py`
+  has the same unbounded list and is not changed: `rtsp/` runs attended sessions, not the box. The exit clean-up checks that the
+  session was not replaced and clears its folders under one hold of `session_lock`, so a start that installs its stop event in between
+  cannot have its folders cleared. A start still creates its folders before it installs that stop event, so a processor that exits in that
+  short gap can still remove them.
+- `app_stream.py`: the start route stops the always-on recorder used by the wizard, clears the session files and starts the cycle thread; the Desktop audit folder and
+  the Desktop-writable check are gone; the four routes that wrote to the Desktop answer 403. A clip length changed with `PATCH /api/stream/config`
+  is saved, so a restart resumes with it.
+  `_save_session_station_state` writes the state file from the session's own values and must be called with `session_lock` held. Every
+  write of the state file here goes through it under that lock, in the same hold as the status read it depends on: `api_stream_stop` sets
+  `stopping` and saves `running: false`; `api_stream_config` saves `running: true` only if the session is still running; `_launch_session`
+  saves with `running` taken from the status at that moment, so a Stop that came in while the threads were starting is kept; and
+  `_apply_pipeline_config_to_running_session` chooses the fallback from the current candidate, installs the reference picture, swaps the
+  config and saves, all in one hold, so the fallback is the latest proven set and a Stop cannot be overwritten. The Stop route no longer
+  calls `station_state.mark_station_stopped`, which re-read the file and could write back a config or candidate older than the session's.
+  The file I/O under the lock is a few small writes, as `gcp_candidate.confirm_gcp_candidate` already does.
+  `_gcp_candidate_for_new_config` is the fallback choice shared by the running and the stopped path: an unproven candidate keeps
+  its own fallback, so two applies in a row never fall back to a set that was itself never proven; otherwise the current config
+  becomes the fallback and its reference picture is kept; with no config there is nothing to fall back to.
+- Tests: see docs/SEQUENTIAL_MODE.md for the two existing test files whose expectations changed and why.
 
 ---
 
@@ -1334,6 +1501,58 @@ behave alike; keep the two in step when either changes.
   leave the box.
 - **Injected clock.** `current_time` defaults to the system clock; tests pass a fixed time.
 
+## agent/pravah_agent/services/restart_service.py
+
+- **A restart needs a readable `sentAt`**, unlike other requests, which are processed without one. Acting
+  twice on a GCP request changes nothing; acting on an old restart takes a working station down.
+- **A `sentAt` in the future is refused too** (answered 425, see below). A box clock that has drifted, or a platform clock that is
+  wrong, would otherwise let a request dated ahead stay fresh for longer than 15 s; a mistaken or forged
+  far-off date would make the request act whenever it arrived. Retained messages are not the reason: the
+  platform policy does not grant `iot:RetainPublish`, and the agent connects with `clean_start=True`, so
+  nothing queued is redelivered on connect.
+- **A box that booted less than 30 minutes ago answers 429 `restart_too_soon`** (`MINIMUM_UPTIME_BEFORE_RESTART_SECONDS`),
+  so a restart that did not fix the box cannot become a reboot loop. The age is the uptime from
+  `/proc/uptime` (`read_box_uptime_seconds`), not a boot timestamp: the box reads only the random boot id
+  elsewhere, and a wall-clock boot time moves when the clock is corrected. A box whose uptime cannot be
+  read restarts.
+- **A running package manager answers 409 `package_upgrade_running`**, because a reboot in the middle of an
+  upgrade can leave dpkg half-configured. The check (`package_manager_is_running`, injected into the
+  service) has two parts. It probes a POSIX lock (`fcntl.lockf`, shared and non-blocking) on
+  `/var/lib/dpkg/lock-frontend` and `/var/lib/dpkg/lock`: dpkg and apt take those with `F_SETLK`, and Linux
+  keeps POSIX locks and `flock` locks apart, so a `flock` probe could never see them. A file that cannot be
+  opened (the files are normally root-only, so the `pravah` user usually cannot) counts as not held. It also
+  scans `/proc` for an `apt`, `apt-get` or `dpkg` process by exact `comm`. `comm` `unattended-upgr` is not
+  enough: on Ubuntu 24.04 `unattended-upgrades.service` always runs the Python script
+  `unattended-upgrade-shutdown --wait-for-signal`, which has the same truncated `comm`, so matching it
+  would refuse every restart. For that `comm` the process counts only when `/proc/<pid>/cmdline` names the
+  script `unattended-upgrade` (the worker), after skipping a leading interpreter; an unreadable `cmdline`
+  is skipped. A machine without the files or `/proc` counts as not running.
+- **Only a future-dated `sentAt` is answered, with 425 `clock_skew`.** A request dated more than 15 s ahead of
+  the box clock cannot be a replay, since a replayed request is always older than its original time, so the
+  only explanation is that the box clock is behind, and saying so is safe. The reply carries
+  `clockSkewSeconds` (whole seconds, rounded) and the box does not reboot. It is sent from the executor like
+  the other replies, so the MQTT callback never waits on the publish. A stale `sentAt` (more than 15 s in the
+  past) stays dropped without a reply: it could be a replay or a box clock that is ahead, and replying would
+  tell a replaying sender that the box is listening. Real clock-sync reporting (`clockSynced`,
+  `clockOffsetSeconds` in the ping reply) belongs to the PR5 follow-up.
+- **The permission is asked first** (`CanReboot`), before the uptime and package manager checks, so a box
+  without the polkit rule answers 503 instead of promising a restart it cannot do. A missing rule is a
+  deterministic setup fault and must not hide behind a 30-minute 429. The order is 503, then 429, then 409.
+- **A box that power-cycles more often than every 30 minutes cannot be restarted remotely**, by design: it
+  answers 429 every time.
+- **The reply is sent, and waited for up to 5 s, before the reboot.** If it cannot be sent the box still
+  reboots: the request arrived, and a box with a failing link is one a user wants restarted.
+- **No wait for the clip in progress.** Restart is used when the box is misbehaving, and the clip cycle may
+  be what is stuck.
+
+## agent/pravah_agent/system/box_power_controller.py
+
+- **`systemctl reboot` through logind, not `sudo`:** the unit sets `NoNewPrivileges`, so `sudo` cannot work.
+- **`CanReboot` must answer `yes`.** `challenge` means a password would be asked for.
+- **The boot id is `/proc/sys/kernel/random/boot_id`,** not the boot time: `btime` moves when the clock is
+  corrected, which would look like a reboot. A machine without it, such as a developer's Mac, sends ping
+  replies without `bootId`.
+
 ## agent/pravah_agent/services/snapshot_upload_service.py
 
 - **The picture goes over HTTPS, the request over MQTT.** A full camera frame (886 KB measured on
@@ -1421,6 +1640,26 @@ behave alike; keep the two in step when either changes.
   acknowledgement. The service polls the outbox every 5 s, publishes what is there, and publishes an
   unacknowledged result again after 60 s. A QoS 1 PUBACK only means IoT Core took the message, not
   that the platform stored it, so the acknowledgement is the only proof of delivery.
+- **Catch-up speed is capped at 2 results per second.** Each poll reads at most
+  `MAX_RESULTS_PER_SECOND * RESULTS_POLL_INTERVAL_SECONDS` = 10 results, so a backlog built up
+  during a long outage drains at 2 per second on average (about 4,000 results in 35 minutes)
+  instead of 4 per second.
+  There is no random start delay: at this rate boxes reconnecting together do not need spreading out.
+- **The newest results go first.** The agent asks the app for `order=newest`, so a fresh measurement is
+  published at the next poll even while an outage backlog is draining, and the backlog drains newest to
+  oldest. Results are timestamped (`measuredAt`) and keyed on `resultId`, so the platform does not depend
+  on arrival order. `rtsp/` ignores the parameter and lists oldest first; only `rtsp_sequential/` (the box
+  app) supports it.
+- **A result's picture is published as a key, never as the image.** The app stores the clip's
+  velocity-vector PNG (`*_camera_overlay_quasi.png`) next to the result, under a name derived from its interval, and the report
+  from the app names it `arrowPhotoName`. The service replaces that with `arrowPhotoKey` only
+  when `report_photo_keys` is on, which `__main__` sets when `PRAVAH_PHOTO_UPLOAD_BASE_URL` is configured, so a box
+  that cannot upload never advertises a picture. The key is the full object path as the uploader stores it:
+  the photo store address's folder (`photo_store_folder`, from `result_photo_uploader.photo_store_folder`, slashes
+  trimmed), then the box id, then the name, so address `https://store/arrow-photos/` gives
+  `arrow-photos/<boxId>/<slotStartEpochSeconds>-<intervalMinutes>.png`; an address with no folder gives `<boxId>/<name>.png`. The name is the interval's, so every result of one interval reports the same key. The platform and
+  any other service can use it as is, with no knowledge of the address. The report is not held back by the picture: it is published as
+  soon as it is queued and the picture follows on its own track (`result_photo_upload_service.py`).
 - **The platform must tolerate duplicates** (it keys on `resultId`). A duplicate is expected whenever
   an acknowledgement is lost or the app could not delete the result.
 - **A refused publish (disconnected) is retried on the next poll** instead of waiting out the 60 s,
@@ -1432,6 +1671,50 @@ behave alike; keep the two in step when either changes.
 - **IoT policy first.** The box must be allowed to subscribe to `gcp/apply` and `results/ack` before
   this agent version runs, or IoT Core refuses those subscriptions. Update the `pravah-box` policy in
   AWS, then deploy.
+
+## agent/pravah_agent/services/result_photo_upload_service.py
+
+- **Its own thread and its own queue, apart from the results.** Pictures are about 100 to 300 KB (an estimate: the
+  1920 by 1080 plot has not been measured on the box) against under 1 KB for a result, so they must not share the
+  report's acknowledgement loop: a slow or down photo store must never delay a measurement reaching the platform.
+- **Delete only after the store accepted it, and only if it is still the bytes that were uploaded.** The app keeps each
+  picture on the SSD until the agent has `PUT` it and got a 2xx, then the agent asks the app to discard it, sending the
+  sha256 of the bytes it read. A 409 (`ResultPhotoChangedError`: a late clip replaced the slot's picture after the read)
+  is not a failure: the service leaves the file, records no hold and no backoff, and uploads it again on the next round
+  under the same key, since an ended slot is listed again. A failed upload leaves it for the next poll, so an outage
+  of the store or of the network loses nothing (until the cap below).
+- **2 pictures per 5 s poll, newest first** (about 0.4 a second), the same reasoning as the results' 2 a second: a
+  backlog after an outage must not flood the store, and the newest picture is the one a person is looking at.
+- **One failure stops the poll** (the loop catches it, logs once on the first failure and once on recovery), not once per
+  waiting picture. Recovery means an upload succeeded, not merely that a poll had nothing to try.
+- **A round that failed and uploaded nothing starts a service-wide backoff** (`_run_photo_upload_round` returns the wait
+  that `_upload_pending_photos_forever` sleeps). It starts at `FAILURE_BACKOFF_INITIAL_SECONDS` (60), doubles on each
+  consecutive such round up to `FAILURE_BACKOFF_MAX_SECONDS` (30 min), and goes back to 60 s as soon as a round uploads
+  anything, even a round that then fails on a later picture. Otherwise the poll stays at 5 s. A store that is reachable but
+  refuses every `PUT` still receives the whole picture each time, so polling it every 5 s cost about a picture per 5 s of
+  SIM data (around 5 GB a day); the backoff caps that at about one picture per 30 min. Every failure counts, the app being
+  unreachable included, because one rule is simpler and a late picture costs nothing: the result it belongs to is reported
+  on its own track.
+- **Any exception for a picture holds that picture** (`_hold_failed_photo`, called from `upload_pending_photos` for any
+  `Exception`), and the loop catches any exception too (`except Exception` in `_run_photo_upload_round`), logs unexpected
+  ones with their traceback, and waits out the same backoff. Before, only `LocalAppError` and `ResultPhotoUploadError` were
+  caught, so an unexpected error such as `http.client.InvalidURL` ended the daemon thread silently and no picture was
+  uploaded again until the agent restarted.
+- **A picture that failed is held, and the hold doubles per picture**: `PHOTO_RETRY_INTERVAL_SECONDS` (60) after its first
+  failure, then twice the previous hold each time it fails again, up to `FAILURE_BACKOFF_MAX_SECONDS`. The list is asked for as
+  many more names as pictures are held. A failure record older than `FORGET_PHOTO_FAILURE_AFTER_SECONDS` (1 h) is dropped,
+  so the records of pictures the app has since pruned do not pile up.
+- **Released pictures go behind fresh ones** (`upload_pending_photos` tries never-failed names first, then released held
+  names, oldest failure first). The first backoff equals the first hold, so a held picture is released by the very next
+  round; at the head of the list it would fail first every round, and since a round stops at its first failure nothing
+  behind it would ever be reached. Ordering it last lets the other pictures drain at the normal 5 s poll while it waits.
+- **The address is a setting, not the message's:** `PRAVAH_PHOTO_UPLOAD_BASE_URL`, `https` unless local, like the
+  platform address. `deploy/agent.env.example` ships it blank, like `PRAVAH_PLATFORM_BASE_URL`: the file is installed as
+  it is, and a placeholder address made `__main__` turn on `report_photo_keys`, so every report advertised an
+  `arrowPhotoKey` for a picture that was never uploaded (a made-up S3 bucket name was worse still: anyone could register it
+  and receive the pictures). Blank means not set: no keys are reported, no uploader is started, and the pictures wait on
+  the box, the oldest dropped past the app's `RESULT_PHOTOS_MAX_COUNT`. The upload is an unauthenticated `PUT`; real S3 needs a presigned URL or signed requests, which is decided when
+  the bucket exists.
 
 ## agent/pravah_agent/web_clients/local_app_client.py
 
@@ -1482,3 +1765,163 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
   state to disk, and `strict` would need each path listed.
 - **Memory is not capped.** Measure it on the box first (`systemctl status pravah-agent`,
   `Memory:`) before setting `MemoryMax`.
+
+## deploy/pravah-agent-reboot.rules
+
+- **Grants `pravah` reboot and nothing else.** It covers the case where someone else is logged in
+  (`reboot-multiple-sessions`) but not `ignore-inhibit`, so a blocking inhibitor lock still refuses the
+  reboot. A delaying lock only postpones it, so do not assume a package upgrade is protected. The rule
+  applies to every process of that user, not only the agent.
+- **That includes `pravah-app`.** The LSPIV Flask app on `127.0.0.1:5002` also runs as `pravah`
+  (`deploy/pravah-app.service`), so it, and any code that gets to run inside it, can reboot the box
+  without a password. The polkit rule cannot tell the two services apart, because it matches the user,
+  not the unit.
+
+## deploy/pravah-app.service
+
+- **The algorithm app starts on boot and after a crash or power cut.** `WantedBy=multi-user.target` plus
+  `Restart=always` brings `rtsp_sequential/app_stream.py` back with the box. On start it calls
+  `_resume_saved_session`, so a session that was running before the cut is running again without anyone
+  opening the browser. A session the operator stopped stays stopped.
+- **State survives on the SSD, everything else stays in RAM.** `PRAVAH_STATE_DIR=/var/lib/pravah`
+  (`StateDirectory=pravah`, owned by `pravah`) holds `station_state.json` (camera URL with password,
+  GCPs, AOI, water level, lens settings, run flag, unproven candidate) and the two reference photos
+  (`gcp_reference.jpg`, `gcp_reference_previous.jpg`), plus the results outbox and waiting result pictures. `PRAVAH_WORK_DIR` stays `/dev/shm/pravah_work`.
+  The state directory is outside the code folder so a redeploy of the code never wipes it, and outside the
+  work directory so the exit clean-up never removes it.
+- **Only the latest proven GCP set is kept.** A new set is a candidate; the previous set and reference photo
+  stay as the fallback until a clip is measured with the new one, then the fallback is dropped (see
+  `gcp_candidate.py`). One state file, rewritten in place.
+- **The results outbox is on the SSD** (`PRAVAH_STATE_DIR/results_outbox`), one small JSON file per result.
+  A result is written, flushed and `fsync`ed (file and directory) before it counts as queued, so a power
+  cut cannot lose one that was queued. The file is deleted as soon as the platform acknowledges it, so on
+  a healthy link the folder is empty within seconds and only results the platform has not yet confirmed
+  stay on the SSD. "Sent" means acknowledged, not published: a publish that reaches the broker but is never
+  stored by the platform must be sent again.
+- **No `ProtectHome`:** unlike the agent, the app runs from `/home/pravah` (code and venv).
+- **`UMask=0077`:** everything the app creates is readable by `pravah` only. `/dev/shm` is readable by every local user, and
+  the work directory there holds ffmpeg's `ffmpeg.log`, which can name the camera address with its password, and the clips;
+  the state directory holds the same address in `station_state.json`. The agent runs as the same user and reads the app over HTTP.
+
+## deploy/assemble_box_app.py
+
+- **Why it exists:** `rtsp_sequential/` used to be a full copy of `rtsp/`, so 68 of its 74 runtime files and 34 of
+  its 42 test files were byte-identical duplicates that every change to `rtsp/` had to be copied into by hand.
+  It now holds only the files that differ, and this script lays them over `rtsp/` to build the app that goes to the box.
+- **Files that are replaced, never merged:** an overlay file replaces the `rtsp/` file of the same path whole.
+  So when `rtsp/app_stream.py`, `processor.py`, `config.py`, `session.py` or `results_outbox.py` changes, the same change
+  has to be made in the overlay copy; the sequential tests exist to catch a missed one.
+- **`streaming/clip_fitness.py` is in the overlay** because the box runs the frame-reading change that is not yet
+  committed in `rtsp/`. Once that change is committed in `rtsp/`, delete the overlay copy.
+- **Left out of the assembled app:** `bin/` (vendored mediamtx, 51 MB), `recordings/`, `static/results`, `rtsp_simulator.py`,
+  caches, and the tests unless `--with-tests` is given. It refuses a target directory that is not empty.
+
+## rtsp_sequential/streaming/results_outbox.py (result photos)
+
+- **The picture is copied out of the output folder at once.** The processor empties the output folder after
+  every clip, so `queue_result_for_report` copies the overlay PNG into `PRAVAH_STATE_DIR/result_photos` (written,
+  `fsync`ed, renamed) before that happens. A power cut after the result is queued cannot lose it.
+- **Only the velocity-vector overlay is kept** (`*_camera_overlay_quasi.png`), not the three-panel plot or the debug
+  files. A clip where the camera moved or the algorithm failed has no picture.
+- **A picture that cannot be stored never blocks the result.** The copy failing returns no photo name and the report
+  is queued without one.
+- **At most 500 pictures wait** (`RESULT_PHOTOS_MAX_COUNT`), oldest dropped, which bounds the SSD use to roughly
+  150 MB at the estimated size. Pictures are independent of results: acknowledging a result does not delete its
+  picture, only a successful upload does.
+- **Names are checked** (`RESULT_PHOTO_NAME_PATTERN`) before any file is touched, so the read and discard routes cannot
+  be pointed at another path. It accepts the slot name `<slotStartEpochSeconds>-<intervalMinutes>.png` and the older
+  `<32 hex>.png` (result id) name, so pictures stored by earlier versions on deployed boxes are still listed, read and
+  uploaded; an old name counts as a slot that ended at its file time and is listed, uploaded and dropped like any other.
+- **One picture per interval, one key per interval** (`_store_result_photo`, `list_result_photos`). The interval is the
+  station setting in `arrow_photo_interval.py` (default 6 h, at least 30 min). The picture is stored as
+  `<slotStartEpochSeconds>-<intervalMinutes>.png`, where the slot is `floor(result["ts"] / interval seconds) * interval
+  seconds`, computed from the result's measurement time and not the file time, so a late clip lands in the slot it was
+  measured in. `os.replace` overwrites the slot's file atomically, so the newest run of a slot wins without any
+  clean-up pass, and every result of the slot reports that same name, so the key is exact: it names the object that the
+  agent uploads once the slot has ended. Slots start at the epoch, so with an interval that does not divide 1440 minutes
+  they do not line up with UTC midnight (6 h slots do: 00:00, 06:00, 12:00, 18:00 UTC; 5 h slots do not), and they do not
+  drift with restarts. `list_result_photos` decides that a slot has ended from the name (`slotStart + minutes * 60 <=
+  now`), never from the file time, and lists only ended slots, newest first; the picture of the running slot waits. A
+  slot with no picture uploads nothing and nothing is carried into the next one. The 500-picture cap (newest slots kept)
+  and the agent's upload backoff are unchanged and work on whatever this lists.
+- **Changing the interval later does not merge or delete existing files.** A new name carries its own interval
+  (`...-360.png` and `...-30.png` can coexist and even cover the same time), so a photo stored under the old setting
+  keeps the key its results were already reported with, and the platform never sees a key whose object was renamed.
+  The price is that around a change two photos can cover overlapping time, which is harmless.
+- **A late clip can overwrite a photo the agent has already read.** A clip whose measurement time falls in an already
+  ended slot replaces that slot's file; if the replacement lands between the agent's read and its discard, a plain delete
+  would drop a picture that was never uploaded. `discard_result_photo` therefore takes the sha256 of the bytes the agent
+  read (`?sha256=` on the `DELETE` route) and, under `_photo_files_lock`, which `_store_result_photo` holds around the
+  `os.replace`, compares it with the file and refuses with `ResultPhotoChangedError` (409 from the route) when it
+  differs. The agent leaves the file and uploads it again next round (see `result_photo_upload_service.py`). A call
+  without `sha256` still deletes unconditionally, so a caller that does not send it keeps working but is exposed to the race.
+
+## rtsp_sequential/streaming/arrow_photo_interval.py
+
+- **A file of its own in `PRAVAH_STATE_DIR` (`arrow_photo_interval.json`), not part of `station_state.json`.** The
+  setting must be savable before any session has started, and `load_station_state` returns nothing until a camera
+  address is saved; the station state is also rewritten at ten call sites that would all have to carry the value.
+- **The 30-minute floor is enforced twice.** `is_valid_arrow_photo_interval_minutes` makes the route refuse
+  anything that is not a whole number of at least 30 (400); `load_arrow_photo_interval_minutes` raises a stored value
+  below 30 to 30 and answers the default for a missing or unreadable file, so a hand-edited file cannot make pictures
+  upload faster than that. There is no upper limit on the box; the slider in the UI stops at 24 h.
+- **The UI control** (`arrowPhotoIntervalControl` in the stream dashboard bar, `dashboard.js`) is hidden until
+  `GET /api/arrow-photo/interval` answers, so the base `rtsp/` app, which has no such route, shows nothing. The label
+  always shows a value the slider can hold: a saved value that is not a multiple of the slider's step (30) is rounded
+  to the step for display, and when the `PUT` fails (a 400 or no answer) `saveArrowPhotoInterval` re-reads the saved
+  value with the `GET` and shows that, instead of leaving the unsaved value on screen.
+- **Slots start at the epoch, not at midnight.** A slot's start is a multiple of the interval counted from 1970-01-01
+  00:00 UTC, so slots coincide with UTC midnight only when the interval divides 1440 minutes (30, 60, 120, 180, 240, 360,
+  480, 720, 1440 do; 90, 300 or 420 do not). Both the box and a platform building the key use the same arithmetic.
+
+- **`results_outbox` future-dated photo slots:** a photo whose slot starts more than one interval ahead of the box clock (the clock was wrong at boot and NTP later fixed it) is listed at once, not hidden until real time catches up, so it cannot block or outlive the 500-photo cap. A slot at most one interval ahead still waits.
+
+## On-site camera view (onsite_view/ and rtsp_sequential/streaming/live_view.py)
+
+A person at the station, with no platform access, aims the camera from a phone.
+
+- **The picture comes through the box** because the camera is on a private cable. The app relays it from
+  `/api/camera/live_view`, so the camera password never leaves the app.
+- **Measurement pauses while a view is open.** The cycle stops the capture in progress, discards that clip and
+  waits. The pause lasts exactly as long as the stream, so a crashed viewer cannot leave measurement paused.
+  The camera is then only asked for one stream; `CAMERA_RELEASE_WAIT_S` gives the capture time to let go.
+- **5 pictures a second, 960 px wide** (`LIVE_VIEW_FRAMES_PER_SECOND`, `LIVE_VIEW_WIDTH_PX`): enough to aim
+  a camera, on a box that may still be measuring the previous clip.
+- **The Wi-Fi is always on.** The NetworkManager connection `pravah-onsite` autoconnects, so the box's own network is up
+  whenever the box is, and `pravah-onsite-view` serves the page all the time. Nothing in the code turns the Wi-Fi on or
+  off, and there is no power button handling: a phone gets no internet through the box, so there is nothing to
+  protect by switching it off. The cost is that anyone in range who has the Wi-Fi password, which is on the cabinet label, can pause
+  measurement by opening the page and touching it, and can keep it paused; they reach nothing else on the box. The service binds `10.42.0.1`, which exists only once the Wi-Fi is up; until then the
+  bind fails, the service exits and `Restart=always` starts it again every 5 s.
+- **One address on every box, `http://pravah.lan/camera/calibrate`.** The box's own `dnsmasq` answers
+  for the name (`deploy/pravah-onsite-view.dnsmasq.conf`), so no domain or internet is needed; the Wi-Fi
+  name tells boxes apart. A dotted name because phone browsers may search for a bare word. Port 80, so no
+  port is typed, which is what `CAP_NET_BIND_SERVICE` is for.
+- **A separate service** (`pravah-onsite-view`), so the app keeps listening only on the box itself. The page is
+  served on the Wi-Fi address only, and has no controls but Done and Show picture.
+- **A viewing ends on Done or after 10 minutes without a touch** (`LONGEST_IDLE_SECONDS` in `page_server.py`). The
+  page reports a touch (`touchstart`, `pointerdown`, `scroll`, `keydown`) to `POST /touch` at most every 20 s. Opening
+  the picture counts as a touch. Loading the page and the page's `/status` poll do not: a forgotten tab keeps
+  polling and streaming, so only a real touch can count as someone being there. `PageServer.page_is_idle`
+  is checked between pieces of the picture, and when it is true, or after Done, the relay closes the
+  connection to the app, which ends the app's stream and so resumes measurement. The page then shows "The picture
+  stopped. Measurement resumes." with a Show picture button, so a person who is still aiming can start again.
+- **Done does not touch the Wi-Fi.** `POST /done` only ends the picture streams (`end_picture_streams`), so a phone that
+  loads the page afterwards starts a new viewing.
+- **The app still ends a stream by itself after 30 minutes** (`LIVE_VIEW_LONGEST_S`) and after 10 s of camera
+  silence (`LIVE_VIEW_LONGEST_SILENCE_S`). The 30 minutes is a limit on one stream, not on the Wi-Fi: someone
+  touching the page continuously is cut off at 30 minutes and can tap Show picture. It is a safety net for a relay
+  that is stuck.
+- **Nothing may stall for good.** A phone that stops reading is dropped after 10 s
+  (`PageRequestHandler.timeout`), and a camera that sends nothing after 10 s.
+- **The page asks whether its picture is still arriving**, because a phone browser can keep showing the last
+  frame of a stream that ended, and someone would aim the camera by it.
+- **The firewall** (`deploy/pravah-onsite-view.nft`) lets a phone reach only the page, DHCP and DNS. The box
+  forwards nothing between any ports, so a phone cannot reach the camera or the router, or browse over the SIM (only its name lookups are passed
+  on by `dnsmasq`), and
+  the forwarding that shared mode switches on does not turn the box into a router. It is loaded before the
+  service starts, so without `nftables` the page is never served.
+- **No polkit rule and no power button handling.** The service needs no permission to switch the network or power the box
+  off, and the box keeps the operating system's default for the power button: one press shuts it down. Nothing in the
+  box code reads the button. The platform can restart a box but nothing remote can start one that is off, so an
+  accidental press at the station turns a box off until someone starts it.

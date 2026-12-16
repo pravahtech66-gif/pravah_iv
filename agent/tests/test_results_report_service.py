@@ -67,7 +67,7 @@ def test_each_pending_result_is_published_as_stored(local_app):
 
     assert [json.loads(payload) for _, payload in mqtt_client.published_messages] == [FIRST_REPORT, SECOND_REPORT]
     assert {topic for topic, _ in mqtt_client.published_messages} == {REPORT_TOPIC}
-    assert app.recorded_requests[0][0] == "/api/results/outbox?limit=20"
+    assert app.recorded_requests[0][0] == "/api/results/outbox?limit=10&order=newest"
 
 
 def test_nothing_pending_publishes_nothing(local_app):
@@ -175,3 +175,45 @@ def test_results_that_are_no_longer_pending_are_forgotten(local_app):
     service.publish_pending_results()
 
     assert service._last_published_at == {}
+
+
+PHOTO_REPORT = {**FIRST_REPORT, "arrowPhotoName": "a" * 32 + ".png"}
+
+
+def test_a_report_with_a_photo_is_published_with_the_photo_key_when_photo_keys_are_on(local_app):
+    app = local_app(results=[PHOTO_REPORT])
+    mqtt_client = FakeIotMqttClient()
+    service = ResultsReportService(
+        mqtt_client, BOX_ID, LocalAppClient(app.base_url), Clock(), ThreadPoolExecutor(max_workers=1),
+        report_photo_keys=True,
+    )
+
+    service.publish_pending_results()
+
+    published = json.loads(mqtt_client.published_messages[0][1])
+    assert published["arrowPhotoKey"] == f"{BOX_ID}/{'a' * 32}.png"
+    assert "arrowPhotoName" not in published
+
+
+def test_the_photo_key_is_the_full_object_path_including_the_photo_store_folder(local_app):
+    app = local_app(results=[PHOTO_REPORT])
+    mqtt_client = FakeIotMqttClient()
+    service = ResultsReportService(
+        mqtt_client, BOX_ID, LocalAppClient(app.base_url), Clock(), ThreadPoolExecutor(max_workers=1),
+        report_photo_keys=True, photo_store_folder="/arrow-photos/",
+    )
+
+    service.publish_pending_results()
+
+    published = json.loads(mqtt_client.published_messages[0][1])
+    assert published["arrowPhotoKey"] == f"arrow-photos/{BOX_ID}/{'a' * 32}.png"
+
+
+def test_a_report_with_a_photo_is_published_without_it_when_photo_keys_are_off(local_app):
+    mqtt_client, service = make_service(local_app(results=[PHOTO_REPORT]))
+
+    service.publish_pending_results()
+
+    published = json.loads(mqtt_client.published_messages[0][1])
+    assert "arrowPhotoKey" not in published
+    assert "arrowPhotoName" not in published

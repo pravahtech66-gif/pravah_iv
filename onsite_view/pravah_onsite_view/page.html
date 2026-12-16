@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera view</title>
+<style>
+body { margin: 0; font-family: sans-serif; background: #111; color: #eee; text-align: center; }
+.view { position: relative; }
+.view img { display: block; width: 100%; }
+.view::before, .view::after { content: ""; position: absolute; background: rgba(255, 255, 255, 0.6); }
+.view::before { left: 50%; top: 0; bottom: 0; width: 1px; }
+.view::after { top: 50%; left: 0; right: 0; height: 1px; }
+[hidden] { display: none; }
+button { margin: 16px; padding: 14px 48px; font-size: 18px; }
+p { margin: 12px; }
+</style>
+</head>
+<body>
+<div class="view" id="view"><img id="picture" alt="Live picture from the camera"></div>
+<p id="message">Starting the camera picture.</p>
+<button id="again" hidden>Show picture</button>
+<button id="done">Done</button>
+<script>
+const viewerId = Math.random().toString(36).slice(2);
+const view = document.getElementById("view");
+const picture = document.getElementById("picture");
+const message = document.getElementById("message");
+const again = document.getElementById("again");
+let startedAt = 0;
+
+function showPicture() {
+  startedAt = Date.now();
+  view.hidden = false;
+  again.hidden = true;
+  message.textContent = "Measurement is paused while this picture is shown.";
+  picture.src = "/live?viewer=" + viewerId + "&started=" + startedAt;
+}
+
+function showStopped(text) {
+  view.hidden = true;
+  again.hidden = false;
+  message.textContent = text;
+  picture.removeAttribute("src");
+}
+
+async function checkPicture() {
+  let showing = false;
+  const giveUp = new AbortController();
+  const giveUpTimer = setTimeout(() => giveUp.abort(), 5000);
+  try {
+    const answer = await fetch("/status?viewer=" + viewerId, { signal: giveUp.signal });
+    showing = (await answer.json()).showing;
+  } catch (failure) {
+    showing = false;
+  }
+  clearTimeout(giveUpTimer);
+  if (!showing && again.hidden && Date.now() - startedAt > 15000) {
+    showStopped("The picture stopped. Measurement resumes.");
+  }
+}
+
+picture.addEventListener("error", () => { if (picture.getAttribute("src")) showStopped("The picture stopped. Measurement resumes."); });
+again.addEventListener("click", showPicture);
+setInterval(checkPicture, 3000);
+let lastTouchSentAt = 0;
+function reportTouch() {
+  const now = Date.now();
+  if (now - lastTouchSentAt < 20000) return;
+  lastTouchSentAt = now;
+  fetch("/touch", { method: "POST" }).catch(() => {});
+}
+["touchstart", "pointerdown", "scroll", "keydown"].forEach((name) => {
+  document.addEventListener(name, reportTouch, { passive: true });
+});
+document.getElementById("done").addEventListener("click", async () => {
+  showStopped("Done. Measurement resumes. If you moved the camera, new ground control points are needed.");
+  try {
+    await fetch("/done", { method: "POST" });
+  } catch (failure) {
+  }
+});
+showPicture();
+</script>
+</body>
+</html>

@@ -1,16 +1,13 @@
 import json
-import os
-import tempfile
 from typing import Optional
 
 from streaming import config as streaming_config
+from streaming.durable_write import write_file_durably
 
 
 def save_station_state(
     rtsp_url: str, batch_duration_s: int, pipeline_config: dict, running: bool, gcp_candidate: Optional[dict] = None
 ) -> None:
-    state_path = streaming_config.STATION_STATE_PATH
-    state_path.parent.mkdir(parents=True, exist_ok=True)
     state = {
         "rtsp_url": rtsp_url,
         "batch_duration_s": batch_duration_s,
@@ -18,15 +15,7 @@ def save_station_state(
         "running": running,
         "gcp_candidate": gcp_candidate,
     }
-    file_descriptor, temporary_name = tempfile.mkstemp(dir=state_path.parent, suffix=".tmp")
-    try:
-        with os.fdopen(file_descriptor, "w") as temporary_file:
-            json.dump(state, temporary_file, default=str)
-        os.replace(temporary_name, state_path)
-    except BaseException:
-        if os.path.exists(temporary_name):
-            os.unlink(temporary_name)
-        raise
+    write_file_durably(streaming_config.STATION_STATE_PATH, json.dumps(state, default=str).encode("utf-8"))
 
 
 def load_station_state() -> Optional[dict]:

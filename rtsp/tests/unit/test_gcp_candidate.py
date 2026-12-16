@@ -100,3 +100,31 @@ def test_a_missing_previous_reference_leaves_the_current_one(clean_state, runnin
     reject_gcp_candidate(running_with_candidate["id"], 4, "x")
 
     assert streaming_config.GCP_REFERENCE_PATH.read_bytes() == b"new-reference"
+
+
+@pytest.mark.parametrize("settle", [
+    lambda candidate_id: confirm_gcp_candidate(candidate_id),
+    lambda candidate_id: reject_gcp_candidate(candidate_id, 4, "x"),
+])
+@pytest.mark.parametrize("status", ["stopping", "stopped"])
+def test_settling_after_stop_does_not_mark_the_station_running_again(clean_state, running_with_candidate, settle, status):
+    with session_lock:
+        session["status"] = status
+
+    assert settle(running_with_candidate["id"]) is True
+
+    state = load_station_state()
+    assert state["running"] is False
+    assert state["gcp_candidate"] is None
+
+
+def test_a_disk_failure_while_rejecting_does_not_reach_the_processor(clean_state, running_with_candidate, monkeypatch):
+    def failing_save(*arguments, **options):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("streaming.gcp_candidate.save_station_state", failing_save)
+
+    assert reject_gcp_candidate(running_with_candidate["id"], 4, "x") is True
+
+    with session_lock:
+        assert session["_pipeline_config"] == OLD_CONFIG

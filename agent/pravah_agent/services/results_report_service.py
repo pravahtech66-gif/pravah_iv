@@ -11,7 +11,8 @@ from pravah_agent.web_clients.local_app_client import LocalAppClient, LocalAppEr
 
 RESULTS_POLL_INTERVAL_SECONDS = 5
 RESEND_INTERVAL_SECONDS = 60
-PENDING_RESULTS_PER_POLL = 20
+MAX_RESULTS_PER_SECOND = 2
+PENDING_RESULTS_PER_POLL = MAX_RESULTS_PER_SECOND * RESULTS_POLL_INTERVAL_SECONDS
 
 log = logging.getLogger(__name__)
 
@@ -25,10 +26,15 @@ class ResultsReportService:
         monotonic_clock: Callable[[], float] = time.monotonic,
         executor: Optional[ThreadPoolExecutor] = None,
         clock_sync_monitor: Optional[ClockSyncMonitor] = None,
+        report_photo_keys: bool = False,
+        photo_store_folder: str = "",
     ):
         self._clock_sync_monitor = clock_sync_monitor
         self._mqtt_client = mqtt_client
         self._local_app_client = local_app_client
+        self._box_id = box_id
+        self._report_photo_keys = report_photo_keys
+        self._photo_store_folder = photo_store_folder.strip("/")
         self._monotonic_clock = monotonic_clock
         self._executor = executor or ThreadPoolExecutor(max_workers=1, thread_name_prefix="results-ack")
         topic_prefix = f"pravah/boxes/{box_id}/results/"
@@ -63,8 +69,17 @@ class ResultsReportService:
             if self._clock_sync_monitor is not None:
                 report = {**report, **self._clock_sync_monitor.current_clock_report_fields()}
             self._mqtt_client.publish_message(
-                self._report_topic, json.dumps(report).encode("utf-8")
+                self._report_topic, json.dumps(self._as_published(report)).encode("utf-8")
             ).add_done_callback(lambda publish_result, result_id=result_id: self._allow_resend_if_refused(result_id, publish_result))
+
+    def _as_published(self, report: dict) -> dict:
+        published = {key: value for key, value in report.items() if key != "arrowPhotoName"}
+        photo_name = report.get("arrowPhotoName")
+        if self._report_photo_keys and isinstance(photo_name, str):
+            published["arrowPhotoKey"] = "/".join(
+                part for part in (self._photo_store_folder, self._box_id, photo_name) if part
+            )
+        return published
 
     def _publish_pending_results_forever(self) -> None:
         while True:
