@@ -342,6 +342,11 @@
       <option value="180">3 min batches</option>
       <option value="240">4 min batches</option>
     </select>
+    <label id="arrowPhotoIntervalControl" style="display:none;align-items:center;gap:6px;font-size:12px;color:var(--ink-900)">
+      Arrow photo every
+      <input type="range" id="arrowPhotoIntervalSlider" min="30" max="1440" step="30" value="360" style="width:120px" oninput="previewArrowPhotoInterval()" onchange="saveArrowPhotoInterval()">
+      <span id="arrowPhotoIntervalLabel" style="min-width:44px;font-weight:600">6 h</span>
+    </label>
     <button class="btn btn-primary btn-sm" id="recStartBtn" onclick="startRecording()" style="display:none">● Record</button>
     <button class="btn btn-danger btn-sm" id="recStopBtn" onclick="stopRecording()" style="display:none">■ Stop Recording</button>
     <span id="recIndicator" style="display:none;font-size:12px;color:var(--aqua-300);font-weight:600;white-space:nowrap"></span>

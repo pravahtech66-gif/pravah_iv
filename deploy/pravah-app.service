@@ -8,6 +8,7 @@ User=pravah
 WorkingDirectory=/home/pravah/Pravah/UI_sequential
 Environment=PRAVAH_WORK_DIR=/dev/shm/pravah_work
 Environment=PRAVAH_STATE_DIR=/var/lib/pravah
+EnvironmentFile=-/etc/pravah/app.env
 Environment=DASK_NUM_WORKERS=1
 Environment=OMP_NUM_THREADS=1
 Environment=OPENBLAS_NUM_THREADS=1
