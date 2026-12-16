@@ -1579,7 +1579,7 @@ A person at the station, with no platform access, aims the camera from a phone.
   a camera, on a box that may still be measuring the previous clip.
 - **The Wi-Fi is always on.** The NetworkManager connection `pravah-onsite` autoconnects, so the box's own network is up
   whenever the box is, and `pravah-onsite-view` serves the page all the time. Nothing in the code turns the Wi-Fi on or
-  off, and there is no power button handling: a phone gets no internet through the box, so there is nothing to
+  off, and the power button has nothing to do with it: a phone gets no internet through the box, so there is nothing to
   protect by switching it off. The cost is that anyone in range who has the Wi-Fi password, which is on the cabinet label, can pause
   measurement by opening the page and touching it, and can keep it paused; they reach nothing else on the box. The service binds `10.42.0.1`, which exists only once the Wi-Fi is up; until then the
   bind fails, the service exits and `Restart=always` starts it again every 5 s.
@@ -1611,7 +1611,10 @@ A person at the station, with no platform access, aims the camera from a phone.
   on by `dnsmasq`), and
   the forwarding that shared mode switches on does not turn the box into a router. It is loaded before the
   service starts, so without `nftables` the page is never served.
-- **No polkit rule and no power button handling.** The service needs no permission to switch the network or power the box
-  off, and the box keeps the operating system's default for the power button: one press shuts it down. Nothing in the
-  box code reads the button. The platform can restart a box but nothing remote can start one that is off, so an
-  accidental press at the station turns a box off until someone starts it.
+- **No polkit rule.** The service needs no permission to switch the network or power the box off.
+- **The power button needs a hold to shut the box down** (`deploy/pravah-power-key.conf`: `HandlePowerKey=ignore`,
+  `HandlePowerKeyLongPress=poweroff`, read by `systemd-logind` from systemd 254 on). A short press, such as one made by
+  accident in the cabinet, does nothing, because the platform can restart a box but nothing remote can start one that is
+  off. Nothing in the box code reads the button. Starting the box is the firmware's: a press or a mains power cycle,
+  not something the operating system can make stricter. It is not known whether this box's firmware cuts the power
+  during a long hold before logind's long-press time is reached; that is the first thing to check on the real box.

@@ -159,22 +159,25 @@ sudo nmcli connection add type wifi ifname wlo1 con-name pravah-onsite autoconne
       earlier service turns the Wi-Fi off when it stops), and remove what the earlier version left:
 
 ```bash
-sudo nmcli connection modify pravah-onsite connection.autoconnect yes && sudo nmcli connection up pravah-onsite && sudo rm -f /etc/polkit-1/rules.d/50-pravah-onsite-view.rules /etc/systemd/logind.conf.d/pravah-power-key.conf && sudo rm -rf /opt/pravah/onsite_view/pravah_onsite_view && sudo systemctl kill -s HUP systemd-logind
+sudo nmcli connection modify pravah-onsite connection.autoconnect yes && sudo nmcli connection up pravah-onsite && sudo rm -f /etc/polkit-1/rules.d/50-pravah-onsite-view.rules && sudo rm -rf /opt/pravah/onsite_view/pravah_onsite_view
 ```
 
-- [ ] From a copy of the repo on the box, install the service and firewall:
+- [ ] From a copy of the repo on the box, install the service, firewall and power button setting:
 
 ```bash
-sudo mkdir -p /opt/pravah/onsite_view /etc/pravah /etc/NetworkManager/dnsmasq-shared.d && sudo cp -r onsite_view/pravah_onsite_view /opt/pravah/onsite_view/
-```
-
-```bash
-sudo install -m 644 deploy/pravah-onsite-view.nft /etc/pravah/onsite-view.nft && sudo install -m 644 deploy/pravah-onsite-view.service /etc/systemd/system/ && sudo install -m 644 deploy/pravah-onsite-view.dnsmasq.conf /etc/NetworkManager/dnsmasq-shared.d/pravah-onsite-view.conf
+sudo mkdir -p /opt/pravah/onsite_view /etc/pravah /etc/systemd/logind.conf.d /etc/NetworkManager/dnsmasq-shared.d && sudo cp -r onsite_view/pravah_onsite_view /opt/pravah/onsite_view/
 ```
 
 ```bash
-sudo systemctl daemon-reload && sudo systemctl enable pravah-onsite-view && sudo systemctl restart pravah-onsite-view
+sudo install -m 644 deploy/pravah-onsite-view.nft /etc/pravah/onsite-view.nft && sudo install -m 644 deploy/pravah-power-key.conf /etc/systemd/logind.conf.d/pravah-power-key.conf && sudo install -m 644 deploy/pravah-onsite-view.service /etc/systemd/system/ && sudo install -m 644 deploy/pravah-onsite-view.dnsmasq.conf /etc/NetworkManager/dnsmasq-shared.d/pravah-onsite-view.conf
 ```
+
+```bash
+sudo systemctl kill -s HUP systemd-logind && sudo systemctl daemon-reload && sudo systemctl enable pravah-onsite-view && sudo systemctl restart pravah-onsite-view
+```
+
+  The `HUP` makes `systemd-logind` reread `logind.conf.d` (systemd 255 and later). Do not restart `systemd-logind`
+  instead: a restart can end the desktop sessions.
 
 - [ ] Label the cabinet with this box's network name and password, `http://pravah.lan/camera/calibrate`
       (and `http://10.42.0.1/camera/calibrate` in case the name does not open).
@@ -216,10 +219,10 @@ through the platform's camera replace message (the platform side is not built ye
 |---|---|
 | See the camera | Join `pravah_<box number>`, open `http://pravah.lan/camera/calibrate` |
 | Finish | Tap **Done** on the page |
-| Shut the box down | Press the power button once, wait for it to switch off |
-| Start a box that is shut down | Press the power button once, or switch the mains power off and on |
+| Shut the box down | Hold the power button for about 5 seconds, until it switches off |
+| Start a box that is shut down | Press the power button, or switch the mains power off and on |
 
-The Wi-Fi is always on. To shut the box down, press the power button once and wait for it to switch off; do not hold the button, because holding it cuts the power without shutting down.
+The Wi-Fi is always on. A short press of the power button does nothing, so an accidental press cannot turn the box off. To shut the box down, hold the button until it switches off.
 
 ## Aiming the camera while standing at the station
 
@@ -245,9 +248,14 @@ to continue.
 
 ## Shutting the box down
 
-The power button works as the operating system's default: one press shuts the box down cleanly. Do not hold it, because
-that cuts the power without shutting down. A box that is shut down stays off: press the button once, or switch its mains
-power off and on, to start it. The platform can restart a box but not shut it down or start it.
+A short press of the power button is ignored, so an accidental press cannot turn the box off. Holding it shuts the box
+down cleanly (`deploy/pravah-power-key.conf`: `HandlePowerKey=ignore`, `HandlePowerKeyLongPress=poweroff`). A box that is
+shut down stays off: press the button, or switch its mains power off and on, to start it. The platform can restart a box
+but not shut it down or start it.
+
+- [ ] Hold the button on the real box and check that it shuts down cleanly (`last -x | head` shows `shutdown`, not a
+      crash). If the hardware cuts the power before the clean shutdown starts, the long press is no safer than power
+      loss; say so before relying on it.
 
 ## Replacing a camera
 
