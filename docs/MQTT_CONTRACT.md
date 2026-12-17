@@ -429,7 +429,7 @@ Topic: `pravah/boxes/{boxId}/results/report`
   "fitnessStatus": "ok",
   "fitnessReasons": [],
   "waterSurfaceElevation": 1.234,
-  "arrowPhotoKey": "arrow-photos/pravah-test-box-01/1796644800-360.png"
+  "arrowPhotoKey": "arrow-photos/pravah-test-box-01/run-1796644800.png"
 }
 ```
 
@@ -452,13 +452,11 @@ state when the report was published. A report queued while the water level senso
   every interval (default 6 hours, set on the box, never below 30 minutes): the next target is the finish time of the
   last chosen picture plus the interval now set on the box, or, before any picture, the next multiple of the interval
   from the epoch. Only runs that begin recording within 5 minutes before the target, or later, produce a picture, and
-  of those the box keeps the one whose result was produced closest to the target (the earlier one on a tie) and
-  uploads only that one. A result whose run did not draw a picture, or whose picture lost to a closer run when the
-  result was produced, carries no key.
-- **A reported key can name an object that never arrives.** A run reports its key as soon as its result is produced, but
-  it is the closest run to the target that is kept. If a later run, still before the target, is closer, the earlier
-  picture is deleted and its key will never have an object. The platform must treat a missing object as "not there
-  yet or never", never as an error. The box keeps at most 500 waiting pictures and drops the oldest. Pictures already
+  of those the box keeps the first one whose result is produced at or after the target and uploads only that one. A result
+  whose run did not draw a picture, or finished before the target, carries no key.
+- **A reported key always names a picture the box keeps**, so the object arrives once the box has uploaded it (a
+  box that is offline uploads later). The box keeps at most 500 waiting pictures and drops the oldest, so a key can
+  still lack an object after a long outage. Pictures already
   waiting on a box under the older names (`<slotStartEpochSeconds>-<intervalMinutes>.png`, `<32 hex>.png`) are still
   uploaded, and results already reported with those keys keep them.
 - `resultId` is unique per result and never reused. The platform keeps it and ignores a second

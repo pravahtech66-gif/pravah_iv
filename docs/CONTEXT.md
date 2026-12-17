@@ -1838,7 +1838,7 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 - **Where a picture is stored is decided by `arrow_photo_schedule.offer_arrow_photo`, not here.** `queue_result_for_report`
   passes it the run's start time (`run_started_epoch_seconds`, the clip's `capture_started_at`; the result's own time
   when a caller gives none), the result's time and the overlay file. It gets back the name to report, or `None` when
-  the picture was not kept (it lost to a closer run, or the copy failed with an `OSError`, which never blocks the
+  the picture was not kept (the run finished before the target, or the copy failed with an `OSError`, which never blocks the
   result). Then it prunes to `RESULT_PHOTOS_MAX_COUNT`.
 - **A late clip can overwrite a photo the agent has already read.** A picture can be replaced (an old
   slot-named file by a late clip, a `run-` file by a run that began in the same second); if the replacement lands between the agent's read and its discard, a plain delete
@@ -1864,18 +1864,17 @@ a paho upgrade renames it, the test fails loudly rather than passing wrongly.
 - **A run is wanted from five minutes before the target** (`ARROW_PHOTO_EARLY_START_MARGIN_SECONDS`), measured on the
   clip's recording start (`capture_started_at`). The margin is a guess at how long a run takes to finish; a run that
   starts earlier is skipped even if it would have finished near the target.
-- **The kept picture is the one whose result time is closest to the target, the earlier on a tie.** A run that finishes
-  before the target is held as `<name>.candidate` (a suffix `RESULT_PHOTO_NAME_PATTERN` does not accept, so it is never
-  listed) and replaced by a later run that is closer, which, before the target, is always the later one. The first run
-  that finishes at or after the target settles it: the closer of that run and the held one is renamed to its `.png`
-  name and listed, the other is dropped, and `last_photo_finished_epoch_seconds` becomes its finish time. Nothing later
-  can be closer, because finish times only grow. A run that loses is reported with no key (`offer_arrow_photo`
-  returns `None`); a held run that is later replaced was already reported with its key, whose object then never exists.
-- **Held state survives a restart**: `arrow_photo_schedule.json` in `PRAVAH_STATE_DIR` holds the last finish time, the
-  held run (name and finish) and the first target. A held run whose file is gone is forgotten; any `.candidate` file the
-  schedule does not name is deleted. A damaged or missing schedule file reads as "no photo yet".
-- **The schedule is written before the settled picture is renamed.** A crash between the two loses that picture (its
-  `.candidate` file is deleted by the next offer) instead of listing two pictures for one target, as renaming first would.
+- **The kept picture is the first run whose result time is at or after the target.** `offer_arrow_photo` compares the
+  run's finish time with the target: earlier, it keeps nothing and returns `None`; at or after, it writes
+  `run-<start>.png`, sets `last_photo_finished_epoch_seconds` to the finish time and drops `first_target_epoch_seconds`. With
+  a 30 minute interval and a last photo at 12:00, a run finishing at 12:29:59 is not kept and one finishing at 12:33:00 is.
+  The earlier "closest to the target" rule had to report a key before the choice was final, so a key could name an
+  object that never existed; with this rule a key is reported only for a picture that is already kept for good.
+- **State is `arrow_photo_schedule.json` in `PRAVAH_STATE_DIR`**: the last finish time and the first target. A damaged or
+  missing file reads as "no photo yet".
+- **The picture is written before the schedule, and removed if the schedule write fails.** A failed picture write
+  leaves the target open for the next run; a crash between the two can leave a picture the schedule does not know,
+  and the next run past the target then adds a second one, which is harmless.
 - **Photos finalised under the old interval-slot scheme are not touched** (see `results_outbox.py`).
 
 ## rtsp_sequential/streaming/arrow_photo_interval.py
