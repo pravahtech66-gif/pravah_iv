@@ -219,16 +219,20 @@ def test_the_outbox_lists_newest_first_when_asked(client, clean_state):
     assert batches == [2, 1, 0]
 
 
+def queue_chosen_photo(source, started_epoch_seconds=1796669000.0):
+    target = (int(started_epoch_seconds // 21600) + 1) * 21600
+    result = {"batch": 1, "ts": target + 1, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}
+    results_outbox.queue_result_for_report(result, 1.0, source, started_epoch_seconds)
+    return results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
+
+
 def test_a_photo_discard_with_the_content_hash_is_refused_with_409_when_the_photo_was_replaced(client, clean_state, tmp_path):
     import hashlib
     source = tmp_path / "overlay.png"
     source.write_bytes(b"first")
-    result = {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}
-    results_outbox.queue_result_for_report(result, 1.0, source)
-    photo_name = results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
+    photo_name = queue_chosen_photo(source)
     sha256_of_what_was_read = hashlib.sha256(client.get(f"/api/results/photos/{photo_name}").data).hexdigest()
-    source.write_bytes(b"late")
-    results_outbox.queue_result_for_report(result, 1.0, source)
+    (streaming_config.RESULT_PHOTOS_DIR / photo_name).write_bytes(b"late")
 
     response = client.delete(f"/api/results/photos/{photo_name}?sha256={sha256_of_what_was_read}")
 
@@ -241,9 +245,7 @@ def test_a_photo_discard_with_the_content_hash_is_refused_with_409_when_the_phot
 def test_a_queued_photo_can_be_listed_read_and_discarded(client, clean_state, tmp_path):
     source = tmp_path / "overlay.png"
     source.write_bytes(b"png-bytes")
-    results_outbox.queue_result_for_report(
-        {"batch": 1, "ts": 1796669777.5, "mean_speed": 0.5, "median_speed": 0.5, "max_speed": 0.9}, 1.0, source)
-    photo_name = results_outbox.list_unreported_results(1)[0]["arrowPhotoName"]
+    photo_name = queue_chosen_photo(source)
 
     assert client.get("/api/results/photos").get_json() == {"photos": [photo_name]}
     response = client.get(f"/api/results/photos/{photo_name}")

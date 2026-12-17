@@ -17,6 +17,7 @@ from streaming.clip_manifest import read_video_stream_info, write_clip_manifest
 from streaming.camera_address import clip_is_from_current_camera, mark_camera_proven, replaced_camera_is_unproven
 from streaming.models.fitness_verdict import FitnessVerdict
 from streaming.video_files import _cleanup_file
+from streaming.arrow_photo_schedule import arrow_photo_is_wanted
 from streaming.results_outbox import queue_result_for_report
 from streaming.gcp_candidate import confirm_gcp_candidate, reject_gcp_candidate
 from piv import run_pipeline
@@ -84,9 +85,9 @@ def _record_session_result(result, stop_event: threading.Event) -> None:
                 del results[: len(results) - SESSION_RESULTS_MAX_COUNT]
 
 
-def _queue_result_for_report_or_log(result, config, arrow_photo_path=None):
+def _queue_result_for_report_or_log(result, config, arrow_photo_path=None, run_started_epoch_seconds=None):
     try:
-        queue_result_for_report(result, config.get("h_a"), arrow_photo_path)
+        queue_result_for_report(result, config.get("h_a"), arrow_photo_path, run_started_epoch_seconds)
     except OSError as e:
         _slog(f"Batch {result['batch']}: could not queue the result for the platform ({e})")
 
@@ -112,6 +113,7 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
             clip_camera_replacement_count = session["_clip_camera_replacement_counts"].pop(
                 batch_idx, session["_camera_replacement_count"])
 
+        run_started_epoch_seconds = capture_started_at if capture_started_at is not None else time.time()
         phase_times = {
             "capture_started_at": capture_started_at,
             "capture_finished_at": capture_finished_at,
@@ -171,7 +173,8 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     "framestep", "frames", "use_stabilization", "use_fixed_intrinsics",
                     "h_a", "h_ref", "lens_position")}
                 _slog(f"Batch {batch_idx}: config sha1={cfg_sha1} {cfg_keys}")
-                job_state = {"log": session["log"], "cancel": False}
+                job_state = {"log": session["log"], "cancel": False,
+                             "skip_camera_overlay": not arrow_photo_is_wanted(run_started_epoch_seconds)}
                 job_id = f"stream_b{batch_idx}"
 
                 with session_lock:
@@ -217,7 +220,8 @@ def _processor_thread(stop_event: threading.Event, batch_ready_event: threading.
                     _record_session_result(result, stop_event)
                     arrow_photo_path = pathlib.Path(output_dir) / f"{batch_path.stem}{ARROW_PHOTO_SUFFIX}"
                     _queue_result_for_report_or_log(
-                        result, config, arrow_photo_path if arrow_photo_path.exists() else None)
+                        result, config, arrow_photo_path if arrow_photo_path.exists() else None,
+                        run_started_epoch_seconds)
                     confirm_gcp_candidate(gcp_candidate_id)
                     mark_camera_proven(clip_camera_replacement_count)
                     _slog(f"Batch {batch_idx}: done — mean {result['mean_speed']} m/s")

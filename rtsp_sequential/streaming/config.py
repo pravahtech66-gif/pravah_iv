@@ -49,6 +49,7 @@ DEFAULT_CAMERA_ADDRESS = os.environ.get("PRAVAH_CAMERA_ADDRESS", "").strip()
 DEFAULT_BATCH_DURATION_S = 60
 REPLACED_CAMERA_MARKER_PATH = STATE_DIR / "replaced_camera_unproven"
 ARROW_PHOTO_INTERVAL_PATH = STATE_DIR / "arrow_photo_interval.json"
+ARROW_PHOTO_SCHEDULE_PATH = STATE_DIR / "arrow_photo_schedule.json"
 SENSOR_CONFIG_PATH = BASE_DIR / "sensor_config.json"
 DESKTOP = pathlib.Path.home() / "Desktop"
 BATCH_COOLDOWN_S = 300

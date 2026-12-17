@@ -5,19 +5,17 @@ import os
 import pathlib
 import re
 import tempfile
-import threading
 import time
 import uuid
 from typing import Optional
 
 from streaming import config as streaming_config
-from streaming.arrow_photo_interval import load_arrow_photo_interval_minutes
+from streaming.arrow_photo_schedule import offer_arrow_photo, photo_files_lock
 
 RESULT_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 SLOT_PHOTO_NAME_PATTERN = re.compile(r"([0-9]{1,12})-([0-9]{1,5})\.png")
-RESULT_PHOTO_NAME_PATTERN = re.compile(r"[0-9a-f]{32}\.png|[0-9]{1,12}-[0-9]{1,5}\.png")
-
-_photo_files_lock = threading.Lock()
+RUN_PHOTO_NAME_PATTERN = re.compile(r"run-([0-9]{1,12})\.png")
+RESULT_PHOTO_NAME_PATTERN = re.compile(r"[0-9a-f]{32}\.png|[0-9]{1,12}-[0-9]{1,5}\.png|run-[0-9]{1,12}\.png")
 
 
 class ResultPhotoChangedError(Exception):
@@ -25,10 +23,23 @@ class ResultPhotoChangedError(Exception):
 
 
 def queue_result_for_report(
-    result: dict, water_surface_elevation: Optional[float], arrow_photo_path: Optional[pathlib.Path] = None
+    result: dict,
+    water_surface_elevation: Optional[float],
+    arrow_photo_path: Optional[pathlib.Path] = None,
+    run_started_epoch_seconds: Optional[float] = None,
 ) -> str:
     result_id = uuid.uuid4().hex
-    arrow_photo_name = _store_result_photo(result["ts"], arrow_photo_path) if arrow_photo_path is not None else None
+    arrow_photo_name = None
+    if arrow_photo_path is not None:
+        try:
+            arrow_photo_name = offer_arrow_photo(
+                result["ts"] if run_started_epoch_seconds is None else run_started_epoch_seconds,
+                result["ts"],
+                arrow_photo_path,
+            )
+            _prune_oldest_photos()
+        except OSError:
+            arrow_photo_name = None
     measured_at = datetime.datetime.fromtimestamp(result["ts"], datetime.timezone.utc)
     report = {
         "resultId": result_id,
@@ -64,33 +75,6 @@ def queue_result_for_report(
     return result_id
 
 
-def _store_result_photo(measured_at_epoch_seconds: float, source_path: pathlib.Path) -> Optional[str]:
-    photos_dir = streaming_config.RESULT_PHOTOS_DIR
-    interval_minutes = load_arrow_photo_interval_minutes()
-    interval_seconds = interval_minutes * 60
-    slot_start_epoch_seconds = int(measured_at_epoch_seconds // interval_seconds) * interval_seconds
-    photo_name = f"{slot_start_epoch_seconds}-{interval_minutes}.png"
-    try:
-        photos_dir.mkdir(parents=True, exist_ok=True)
-        file_descriptor, temporary_name = tempfile.mkstemp(dir=photos_dir, suffix=".tmp")
-        try:
-            with os.fdopen(file_descriptor, "wb") as temporary_file, open(source_path, "rb") as source_file:
-                temporary_file.write(source_file.read())
-                temporary_file.flush()
-                os.fsync(temporary_file.fileno())
-            with _photo_files_lock:
-                os.replace(temporary_name, photos_dir / photo_name)
-            _sync_directory(photos_dir)
-        except BaseException:
-            if os.path.exists(temporary_name):
-                os.unlink(temporary_name)
-            raise
-    except OSError:
-        return None
-    _prune_oldest_photos()
-    return photo_name
-
-
 def list_result_photos(limit: int) -> list:
     now_epoch_seconds = time.time()
     ended_names = []
@@ -114,7 +98,7 @@ def discard_result_photo(photo_name: str, expected_sha256: Optional[str] = None)
     if not RESULT_PHOTO_NAME_PATTERN.fullmatch(photo_name):
         return False
     photo_path = streaming_config.RESULT_PHOTOS_DIR / photo_name
-    with _photo_files_lock:
+    with photo_files_lock:
         if expected_sha256 is not None:
             try:
                 current_sha256 = hashlib.sha256(photo_path.read_bytes()).hexdigest()
@@ -130,6 +114,9 @@ def discard_result_photo(photo_name: str, expected_sha256: Optional[str] = None)
 
 
 def _photo_slot_start_epoch_seconds(photo_path: pathlib.Path) -> Optional[float]:
+    run_match = RUN_PHOTO_NAME_PATTERN.fullmatch(photo_path.name)
+    if run_match is not None:
+        return float(run_match.group(1))
     slot_match = SLOT_PHOTO_NAME_PATTERN.fullmatch(photo_path.name)
     if slot_match is not None:
         return float(slot_match.group(1))
@@ -140,6 +127,8 @@ def _photo_slot_start_epoch_seconds(photo_path: pathlib.Path) -> Optional[float]
 
 
 def _photo_slot_end_epoch_seconds(photo_path: pathlib.Path) -> Optional[float]:
+    if RUN_PHOTO_NAME_PATTERN.fullmatch(photo_path.name) is not None:
+        return 0.0
     slot_match = SLOT_PHOTO_NAME_PATTERN.fullmatch(photo_path.name)
     if slot_match is not None:
         slot_start_epoch_seconds = float(slot_match.group(1))
